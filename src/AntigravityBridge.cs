@@ -210,6 +210,12 @@ namespace CodexUsage
             }
         }
 
+        public static bool IsLiveUpdateSource(string updateSource)
+        {
+            return string.Equals(updateSource, "agy_usage_json", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(updateSource, "agy_statusline_live", StringComparison.OrdinalIgnoreCase);
+        }
+
         public static string NormalizeAntigravityPlanType(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return "unknown";
@@ -243,6 +249,77 @@ namespace CodexUsage
             if (quotaDict == null || quotaDict.Count == 0)
                 throw new InvalidOperationException("Antigravity statusLine payload did not include quota buckets yet.");
 
+            var entries = new List<KeyValuePair<string, Dictionary<string, object>>>();
+            foreach (var kv in quotaDict)
+            {
+                var entry = kv.Value as Dictionary<string, object>;
+                if (entry != null) entries.Add(new KeyValuePair<string, Dictionary<string, object>>(kv.Key, entry));
+            }
+            return BuildLiveResultFromBuckets(entries, email, planType, cliVer, "agy_statusline_live", nowMs);
+        }
+
+        public static LiveAntigravityFetchResult ParseUsageCommandJson(string json, long nowMs)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+                throw new InvalidOperationException("Antigravity usage command returned an empty response.");
+
+            string trimmed = json.Trim().TrimStart('\uFEFF');
+            var root = JsonUtil.DeserializeDict(trimmed);
+            if (root == null)
+                throw new InvalidOperationException("Invalid Antigravity usage JSON response.");
+
+            string status = JsonUtil.GetString(root, "status");
+            if (!string.IsNullOrEmpty(status) && !string.Equals(status, "SUCCESS", StringComparison.OrdinalIgnoreCase))
+            {
+                string errMsg = JsonUtil.GetString(root, "response") ?? JsonUtil.GetString(root, "error") ?? ("status=" + status);
+                throw new InvalidOperationException("Antigravity usage failed: " + errMsg);
+            }
+
+            var cmd = JsonUtil.GetDict(root, "command");
+            var data = JsonUtil.GetDict(cmd, "data") ?? JsonUtil.GetDict(root, "data");
+            object groupsObj = null;
+            if (data == null || !data.TryGetValue("groups", out groupsObj) || !(groupsObj is System.Collections.IEnumerable) || groupsObj is string)
+                throw new InvalidOperationException("Antigravity usage JSON did not contain quota groups.");
+
+            var entries = new List<KeyValuePair<string, Dictionary<string, object>>>();
+            foreach (var grpObj in (System.Collections.IEnumerable)groupsObj)
+            {
+                var grp = grpObj as Dictionary<string, object>;
+                if (grp == null) continue;
+                object bucketsObj;
+                if (!grp.TryGetValue("buckets", out bucketsObj) || !(bucketsObj is System.Collections.IEnumerable) || bucketsObj is string)
+                    continue;
+                foreach (var bObj in (System.Collections.IEnumerable)bucketsObj)
+                {
+                    var bucket = bObj as Dictionary<string, object>;
+                    if (bucket == null) continue;
+                    string id = JsonUtil.GetString(bucket, "id");
+                    if (string.IsNullOrWhiteSpace(id)) id = JsonUtil.GetString(bucket, "name") ?? "quota";
+                    entries.Add(new KeyValuePair<string, Dictionary<string, object>>(id, bucket));
+                }
+            }
+
+            if (entries.Count == 0)
+                throw new InvalidOperationException("Antigravity usage JSON contained no quota buckets.");
+
+            return BuildLiveResultFromBuckets(
+                entries,
+                JsonUtil.GetString(root, "email"),
+                NormalizeAntigravityPlanType(JsonUtil.GetString(root, "plan_tier")),
+                JsonUtil.GetString(root, "version"),
+                "agy_usage_json",
+                nowMs);
+        }
+
+        private static LiveAntigravityFetchResult BuildLiveResultFromBuckets(
+            IEnumerable<KeyValuePair<string, Dictionary<string, object>>> entries,
+            string email,
+            string planType,
+            string cliVer,
+            string updateSource,
+            long nowMs)
+        {
+            long nowSec = nowMs / 1000;
             RateLimitWindow gShort = null;
             RateLimitWindow gWeekly = null;
             RateLimitWindow pShort = null;
@@ -250,13 +327,14 @@ namespace CodexUsage
             double? aiCredits = null;
             var extraById = new Dictionary<string, RateLimitSnapshot>();
 
-            foreach (var kv in quotaDict)
+            foreach (var kv in entries)
             {
-                var entry = kv.Value as Dictionary<string, object>;
+                var entry = kv.Value;
                 if (entry == null) continue;
                 if (JsonUtil.GetBool(entry, "disabled")) continue;
 
                 string keyLow = (kv.Key ?? "").ToLowerInvariant();
+                string windowKind = (JsonUtil.GetString(entry, "window") ?? "").ToLowerInvariant();
 
                 double? remAmt = TryReadDouble(entry, "remaining_amount");
                 double? remFrac = TryReadDouble(entry, "remaining_fraction");
@@ -280,8 +358,8 @@ namespace CodexUsage
                     resetAtSec = null;
                 }
 
-                bool isWeekly = keyLow.Contains("week") || keyLow.Contains("7d");
-                bool isShort = keyLow.Contains("5h") || keyLow.Contains("hour") || keyLow.Contains("short");
+                bool isWeekly = windowKind == "weekly" || keyLow.Contains("week") || keyLow.Contains("7d");
+                bool isShort = windowKind == "5h" || keyLow.Contains("5h") || keyLow.Contains("hour") || keyLow.Contains("short");
                 long durMins = isWeekly ? 10080 : (isShort ? 300 : 10080);
 
                 var win = new RateLimitWindow
@@ -361,7 +439,7 @@ namespace CodexUsage
                 antigravityUsage = new AntigravityUsageSnapshot
                 {
                     aiCreditsRemaining = aiCredits,
-                    updateSource = "agy_statusline_live"
+                    updateSource = updateSource
                 }
             };
 
@@ -397,13 +475,68 @@ namespace CodexUsage
             catch { return null; }
         }
 
-        public static Task<LiveAntigravityFetchResult> FetchAntigravityLiveAsync(string customPath, string tempBaseDir = null, int timeoutMs = 15000)
+        private static bool TryFetchUsageSubcommand(ResolvedBinary agy, int timeoutMs, out LiveAntigravityFetchResult result, out string failureReason)
+        {
+            result = null;
+            failureReason = null;
+            try
+            {
+                var psi = new ProcessStartInfo(agy.Command, "usage --json")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                using (var proc = Process.Start(psi))
+                {
+                    if (proc == null) return false;
+                    try { proc.StandardInput.Close(); } catch { }
+                    var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                    var stderrTask = proc.StandardError.ReadToEndAsync();
+                    int waitMs = Math.Max(timeoutMs, 20000);
+                    if (!proc.WaitForExit(waitMs))
+                    {
+                        try { proc.Kill(); } catch { }
+                        failureReason = "Timed out waiting for 'agy usage --json'.";
+                        return false;
+                    }
+                    string stdout = stdoutTask.GetAwaiter().GetResult();
+                    string stderr = stderrTask.GetAwaiter().GetResult();
+                    if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
+                    {
+                        result = ParseUsageCommandJson(stdout, JsonUtil.UnixNowMs());
+                        return true;
+                    }
+                    string combined = (stderr + "\n" + stdout).Trim();
+                    string low = combined.ToLowerInvariant();
+                    if (low.Contains("unknown command") || low.Contains("unexpected argument") || low.Contains("unknown flag"))
+                        return false;
+                    failureReason = combined;
+                }
+            }
+            catch (Exception ex)
+            {
+                failureReason = ex.Message;
+            }
+            return false;
+        }
+
+        public static Task<LiveAntigravityFetchResult> FetchAntigravityLiveAsync(string customPath, string tempBaseDir = null, int timeoutMs = 20000)
         {
             return Task.Run(delegate
             {
                 var agy = FindAgyCliExecutable(customPath);
                 if (agy == null)
                     throw new InvalidOperationException("Antigravity CLI (agy.exe) was not found. Install via PowerShell: irm https://antigravity.google/cli/install.ps1 | iex");
+
+                LiveAntigravityFetchResult directResult;
+                string usageErr;
+                if (TryFetchUsageSubcommand(agy, timeoutMs, out directResult, out usageErr))
+                    return directResult;
 
                 string root = string.IsNullOrEmpty(tempBaseDir) ? Path.GetTempPath() : tempBaseDir;
                 string workDir = Path.Combine(root, "agysl_" + Guid.NewGuid().ToString("N").Substring(0, 10));

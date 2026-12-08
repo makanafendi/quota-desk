@@ -61,17 +61,45 @@ namespace CodexUsage
                 return customPath.Trim();
 
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string[] candidates = new[]
             {
                 Path.Combine(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"),
                 Path.Combine(user, ".local", "bin", "claude.exe"),
-                Path.Combine(user, ".claude", "local", "claude.exe")
+                Path.Combine(user, ".claude", "local", "claude.exe"),
+                Path.Combine(localAppData, "Programs", "claude", "claude.exe"),
+                Path.Combine(localAppData, "Microsoft", "WinGet", "Links", "claude.exe")
             };
             foreach (var cand in candidates)
             {
                 if (File.Exists(cand)) return cand;
             }
+
+            try
+            {
+                var psi = new ProcessStartInfo("where.exe", "claude")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                using (var proc = Process.Start(psi))
+                {
+                    string stdout = proc.StandardOutput.ReadToEnd();
+                    proc.WaitForExit(3000);
+                    string[] lines = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    foreach (var rawLine in lines)
+                    {
+                        string line = rawLine.Trim();
+                        if (line.ToLowerInvariant().EndsWith(".exe") && File.Exists(line))
+                            return line;
+                    }
+                }
+            }
+            catch { }
+
             return null;
         }
 

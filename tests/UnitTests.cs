@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using Microsoft.Win32;
 using CodexUsage;
@@ -294,6 +296,13 @@ public static class UnitTests
 
         Run("CodexBridge: live native codex.exe read-only check & OAuth start/cancel", delegate
         {
+            Assert(CodexJsonRpcClient.BuildAppServerArgs("") == "app-server", "Default app-server args must omit --stdio");
+            Assert(CodexJsonRpcClient.BuildAppServerArgs("node wrapper.js") == "node wrapper.js app-server", "Prefix args must prepend cleanly");
+            Assert(CodexJsonRpcClient.BuildAppServerArgs("", true) == "app-server --stdio", "Legacy fallback args must include --stdio");
+
+            if (string.Equals(Environment.GetEnvironmentVariable("SKIP_LIVE_CLI_TESTS"), "1", StringComparison.Ordinal))
+                return;
+
             var info = CodexBridge.InspectCodexBinary("");
             Assert(info.found && !string.IsNullOrEmpty(info.path), "Native codex.exe not found");
             var bin = CodexBridge.FindCodexExecutable("");
@@ -340,6 +349,105 @@ public static class UnitTests
                 + "]}";
             Assert(AppUpdater.ReadTagName(releaseJson) == "v1.2.0", "Release tag");
             Assert(AppUpdater.PickSetupAssetUrl(releaseJson) == "https://example.com/setup.exe", "Setup asset must be chosen");
+            string silentArgs = AppUpdater.BuildSilentUpdateArgs();
+            Assert(silentArgs.Contains("/VERYSILENT") && silentArgs.Contains("/LAUNCHAFTERUPDATE=1"), "Updater must invoke Inno Setup silently with relaunch flag");
+            string bgArgs = AppUpdater.BuildBackgroundInstallArgs(@"C:\Users\Demo\AppData\Local\Programs\Quota Desk\");
+            Assert(bgArgs.Contains("/NOCLOSEAPPLICATIONS") && bgArgs.Contains("/DIR=\"C:\\Users\\Demo\\AppData\\Local\\Programs\\Quota Desk\""), "Background install must pass /NOCLOSEAPPLICATIONS and trimmed /DIR");
+            Assert(AppUpdater.BuildRestartArgs() == "--wait-mutex", "Restart must pass --wait-mutex");
+
+            string updTmp = Path.Combine(Path.GetTempPath(), "usage-updater-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(updTmp);
+            try
+            {
+                string fakeAppDir = Path.Combine(updTmp, "app");
+                string fakeUpdateDir = Path.Combine(updTmp, "updates");
+                Directory.CreateDirectory(fakeAppDir);
+                Directory.CreateDirectory(fakeUpdateDir);
+
+                string fakeSelf = Path.Combine(fakeAppDir, "Quota Desk.exe");
+                File.WriteAllText(fakeSelf, "OLD_EXE", Encoding.UTF8);
+                string stagedOld;
+                Assert(AppUpdater.StageSelfBinaryForInstall(fakeSelf, out stagedOld), "StageSelfBinaryForInstall must rename exe");
+                Assert(!File.Exists(fakeSelf) && File.Exists(stagedOld), "Staged .old backup must exist");
+                AppUpdater.RollbackStagedSelfBinary(fakeSelf, stagedOld);
+                Assert(File.Exists(fakeSelf) && !File.Exists(stagedOld), "Rollback must restore original exe");
+
+                File.WriteAllText(fakeSelf + ".old", "STALE", Encoding.UTF8);
+                File.WriteAllText(Path.Combine(fakeUpdateDir, "Quota Desk Setup.exe.download"), "PARTIAL", Encoding.UTF8);
+                AppUpdater.CleanupOldUpdateArtifacts(fakeAppDir, fakeUpdateDir);
+                Assert(!File.Exists(fakeSelf + ".old") && !File.Exists(Path.Combine(fakeUpdateDir, "Quota Desk Setup.exe.download")), "CleanupOldUpdateArtifacts must remove .old and .download files");
+
+                var portFinder = new TcpListener(IPAddress.Loopback, 0);
+                portFinder.Start();
+                int port = ((IPEndPoint)portFinder.LocalEndpoint).Port;
+                portFinder.Stop();
+
+                byte[] fakeSetupBytes = new byte[80000];
+                for (int bi = 0; bi < fakeSetupBytes.Length; bi++) fakeSetupBytes[bi] = (byte)(bi & 0xFF);
+                string prefix = "http://127.0.0.1:" + port + "/";
+                using (var listener = new HttpListener())
+                {
+                    listener.Prefixes.Add(prefix);
+                    listener.Start();
+                    var srvTask = System.Threading.Tasks.Task.Run(delegate
+                    {
+                        for (int reqCount = 0; reqCount < 2; reqCount++)
+                        {
+                            var ctx = listener.GetContext();
+                            if (ctx.Request.RawUrl.StartsWith("/latest", StringComparison.Ordinal))
+                            {
+                                string mockJson = "{\"tag_name\":\"v9.9.9\",\"assets\":[{\"name\":\"Quota Desk Setup.exe\",\"browser_download_url\":\"" + prefix + "setup.exe\"}]}";
+                                byte[] buf = Encoding.UTF8.GetBytes(mockJson);
+                                ctx.Response.ContentType = "application/json";
+                                ctx.Response.ContentLength64 = buf.Length;
+                                ctx.Response.OutputStream.Write(buf, 0, buf.Length);
+                            }
+                            else
+                            {
+                                ctx.Response.ContentType = "application/octet-stream";
+                                ctx.Response.ContentLength64 = fakeSetupBytes.Length;
+                                ctx.Response.OutputStream.Write(fakeSetupBytes, 0, fakeSetupBytes.Length);
+                            }
+                            ctx.Response.OutputStream.Close();
+                        }
+                    });
+
+                    var seenStages = new List<UpdateStage>();
+                    Action<UpdateState> obs = delegate (UpdateState s)
+                    {
+                        lock (seenStages)
+                        {
+                            if (seenStages.Count == 0 || seenStages[seenStages.Count - 1] != s.Stage)
+                                seenStages.Add(s.Stage);
+                        }
+                    };
+                    AppUpdater.StateChanged += obs;
+                    try
+                    {
+                        var chk = AppUpdater.CheckForUpdatesAsync(true, prefix + "latest").GetAwaiter().GetResult();
+                        Assert(chk.Stage == UpdateStage.Available && chk.LatestVersion == "9.9.9", "CheckForUpdatesAsync must reach Available for newer version");
+
+                        var dlInst = AppUpdater.DownloadAndInstallAsync(fakeUpdateDir, delegate (string setup, string dir)
+                        {
+                            Assert(File.Exists(setup) && new FileInfo(setup).Length == fakeSetupBytes.Length, "Downloaded setup bytes must match");
+                            return System.Threading.Tasks.Task.FromResult(0);
+                        }).GetAwaiter().GetResult();
+                        Assert(dlInst.Stage == UpdateStage.ReadyToRestart && dlInst.LatestVersion == "9.9.9", "DownloadAndInstallAsync must end at ReadyToRestart");
+                        Assert(seenStages.Contains(UpdateStage.Downloading) && seenStages.Contains(UpdateStage.Installing) && seenStages.Contains(UpdateStage.ReadyToRestart),
+                            "Must emit Downloading, Installing, and ReadyToRestart stages");
+                    }
+                    finally
+                    {
+                        AppUpdater.StateChanged -= obs;
+                        AppUpdater.SetStateForTesting(new UpdateState());
+                    }
+                    srvTask.GetAwaiter().GetResult();
+                }
+            }
+            finally
+            {
+                NativeDpapiVault.ShredAndRemoveDirectory(updTmp);
+            }
 
             string cursorArgs = GrokBridge.BuildCursorLaunchArguments(@"C:\Profiles\Joanna");
             Assert(cursorArgs.Contains(@"--user-data-dir C:\Profiles\Joanna"), "Cursor launch must target that account's profile");
@@ -426,6 +534,9 @@ public static class UnitTests
 
         Run("GrokBridge: live grok.exe & Cursor.exe detection and ephemeral device-code start/cancel", delegate
         {
+            if (string.Equals(Environment.GetEnvironmentVariable("SKIP_LIVE_CLI_TESTS"), "1", StringComparison.Ordinal))
+                return;
+
             var gInfo = GrokBridge.InspectGrokBinary("");
             Assert(gInfo.found && !string.IsNullOrEmpty(gInfo.path), "Installed grok.exe should be detected");
             var cInfo = GrokBridge.InspectCursorBinary("");
@@ -473,8 +584,11 @@ public static class UnitTests
             var extraAg = Scoring.GetExtraLimitBuckets(snap.rateLimitsByLimitId, snap.rateLimits.limitId);
             Assert(extraAg.Count == 1 && extraAg[0].primary.usedPercent == 5, "GetExtraLimitBuckets must return single partner bucket");
 
-            var agBin = AntigravityBridge.InspectAntigravityBinary("");
-            Assert(agBin.found && agBin.version.ToLowerInvariant().Contains("agy"), "Installed agy CLI should be detected");
+            if (!string.Equals(Environment.GetEnvironmentVariable("SKIP_LIVE_CLI_TESTS"), "1", StringComparison.Ordinal))
+            {
+                var agBin = AntigravityBridge.InspectAntigravityBinary("");
+                Assert(agBin.found && agBin.version.ToLowerInvariant().Contains("agy"), "Installed agy CLI should be detected");
+            }
 
             string slJson = "{"
                 + "\"product\":\"antigravity\","
@@ -495,6 +609,28 @@ public static class UnitTests
             var pRl = slRes.Snapshot.rateLimitsByLimitId["partner"];
             Assert(Scoring.GetRemainingPercent(pRl.primary) == 100 && pRl.primary.resetsAt == null, "3p-5h unused Ready window");
             Assert(slRes.Snapshot.antigravityUsage.aiCreditsRemaining.HasValue && Math.Abs(slRes.Snapshot.antigravityUsage.aiCreditsRemaining.Value - 42.0) < 0.01, "AI credits remaining_amount");
+
+            string usageCmdJson = "{"
+                + "\"status\":\"SUCCESS\","
+                + "\"command\":{\"name\":\"usage\",\"data\":{\"groups\":["
+                + "{\"name\":\"Gemini Models\",\"buckets\":["
+                + "{\"id\":\"gemini-weekly\",\"window\":\"weekly\",\"remaining_fraction\":0.7275,\"reset_time\":\"2026-12-13T03:38:14Z\"},"
+                + "{\"id\":\"gemini-5h\",\"window\":\"5h\",\"remaining_fraction\":0.9113,\"reset_time\":\"2026-12-07T18:32:21Z\"}"
+                + "]},"
+                + "{\"name\":\"Claude and GPT models\",\"buckets\":["
+                + "{\"id\":\"3p-weekly\",\"window\":\"weekly\",\"remaining_fraction\":0.2985,\"reset_time\":\"2026-12-11T12:12:10Z\"},"
+                + "{\"id\":\"3p-5h\",\"window\":\"5h\",\"remaining_fraction\":1,\"reset_time\":\"1970-01-01T00:00:00Z\"}"
+                + "]}"
+                + "]}}}";
+            var cmdRes = AntigravityBridge.ParseUsageCommandJson(usageCmdJson, nowSec * 1000);
+            Assert(Scoring.GetRemainingPercent(cmdRes.Snapshot.rateLimits.primary) == 91, "usage cmd gemini-5h 91%");
+            Assert(Scoring.GetRemainingPercent(cmdRes.Snapshot.rateLimits.secondary) == 73, "usage cmd gemini-weekly 73%");
+            var cmdPartner = cmdRes.Snapshot.rateLimitsByLimitId["partner"];
+            Assert(Scoring.GetRemainingPercent(cmdPartner.primary) == 100 && cmdPartner.primary.resetsAt == null, "usage cmd 3p-5h Ready");
+            Assert(Scoring.GetRemainingPercent(cmdPartner.secondary) == 30, "usage cmd 3p-weekly 30%");
+
+            if (string.Equals(Environment.GetEnvironmentVariable("SKIP_LIVE_CLI_TESTS"), "1", StringComparison.Ordinal))
+                return;
 
             var liveAg = AntigravityBridge.FetchAntigravityLiveAsync("").GetAwaiter().GetResult();
             Assert(liveAg != null && liveAg.Snapshot != null && liveAg.Snapshot.rateLimits != null, "Live agy sync snapshot");
@@ -755,6 +891,14 @@ public static class UnitTests
                 Assert(svc.IsBinaryCacheWarm, "Binary cache should be warm after GetDashboardState");
                 svc.UpdateSettings(s => s.theme = "light");
                 Assert(svc.IsBinaryCacheWarm, "Non-path UpdateSettings must keep binary cache warm");
+                svc.UpdateSettings(s => s.customClaudePath = Path.Combine(tmp, "fake-claude.exe"));
+                Assert(!svc.IsBinaryCacheWarm, "Changing customClaudePath must invalidate binary cache");
+
+                svc.SaveWindowBounds(520, 460, false);
+                double? smallW, smallH;
+                bool smallMax;
+                svc.GetSavedWindowBounds(out smallW, out smallH, out smallMax);
+                Assert(smallW.HasValue && Math.Abs(smallW.Value - 520) < 0.1 && !smallMax, "Compact 520px window bounds must persist");
 
                 svc.SaveWindowBounds(1260, 740, true);
                 var svcReload = new AccountService(statePath, vault, Path.Combine(tmp, "bk-c"), Path.Combine(tmp, "c-auth.json"), tmp, Path.Combine(tmp, "g-auth.json"), Path.Combine(tmp, "bk-g"));

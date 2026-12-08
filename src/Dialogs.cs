@@ -785,7 +785,7 @@ namespace CodexUsage
                     desc.Margin = new Thickness(0, 0, 0, 12);
                     inner.Children.Add(desc);
 
-                    var btnRow = new StackPanel { Orientation = Orientation.Horizontal };
+                    var btnRow = new WrapPanel { Orientation = Orientation.Horizontal };
                     var syncBtn = UiControls.MakeButton(
                         _busy ? "Syncing Live Quota…" : "Sync Live Antigravity",
                         _palette, ButtonVariant.Primary, async delegate
@@ -812,7 +812,7 @@ namespace CodexUsage
                             }
                         });
                     syncBtn.IsEnabled = !_busy;
-                    syncBtn.Margin = new Thickness(0, 0, 8, 0);
+                    syncBtn.Margin = new Thickness(0, 0, 8, 6);
                     btnRow.Children.Add(syncBtn);
 
                     var openBtn = UiControls.MakeButton("Open Antigravity", _palette, ButtonVariant.Default, delegate
@@ -821,6 +821,7 @@ namespace CodexUsage
                         catch (Exception ex) { ShowError(ex.Message); }
                     });
                     openBtn.IsEnabled = !_busy;
+                    openBtn.Margin = new Thickness(0, 0, 0, 6);
                     btnRow.Children.Add(openBtn);
                     inner.Children.Add(btnRow);
                 }
@@ -838,7 +839,7 @@ namespace CodexUsage
                     cmdBox.Margin = new Thickness(0, 0, 0, 12);
                     inner.Children.Add(cmdBox);
 
-                    var btnRow = new StackPanel { Orientation = Orientation.Horizontal };
+                    var btnRow = new WrapPanel { Orientation = Orientation.Horizontal };
                     var instBtn = UiControls.MakeButton(
                         _busy ? "Installing Antigravity CLI…" : "Install Antigravity CLI",
                         _palette, ButtonVariant.Primary, async delegate
@@ -862,7 +863,7 @@ namespace CodexUsage
                             if (!_closed) RenderTabContent();
                         });
                     instBtn.IsEnabled = !_busy;
-                    instBtn.Margin = new Thickness(0, 0, 8, 0);
+                    instBtn.Margin = new Thickness(0, 0, 8, 6);
                     btnRow.Children.Add(instBtn);
 
                     Button copyCmdBtn = null;
@@ -874,6 +875,7 @@ namespace CodexUsage
                             ShowError("Windows clipboard is busy. Please copy the command manually.");
                     });
                     copyCmdBtn.IsEnabled = !_busy;
+                    copyCmdBtn.Margin = new Thickness(0, 0, 0, 6);
                     btnRow.Children.Add(copyCmdBtn);
                     inner.Children.Add(btnRow);
                 }
@@ -1484,7 +1486,13 @@ namespace CodexUsage
                 titleLine.Children.Add(act);
             }
             else if (_provider == Providers.Antigravity && _account.snapshot != null && _account.snapshot.antigravityUsage != null &&
-                string.Equals(_account.snapshot.antigravityUsage.updateSource, "agy_statusline_live", StringComparison.OrdinalIgnoreCase))
+                AntigravityBridge.IsLiveUpdateSource(_account.snapshot.antigravityUsage.updateSource))
+            {
+                var live = UiControls.MakeIconPill(Icons.Check(_palette.Accent, 11), "Live", _palette.AccentBg, _palette.Accent, _palette.AccentBorder);
+                live.Margin = new Thickness(0, 0, 6, 4);
+                titleLine.Children.Add(live);
+            }
+            else if (_provider == Providers.Claude)
             {
                 var live = UiControls.MakeIconPill(Icons.Check(_palette.Accent, 11), "Live", _palette.AccentBg, _palette.Accent, _palette.AccentBorder);
                 live.Margin = new Thickness(0, 0, 6, 4);
@@ -1505,7 +1513,9 @@ namespace CodexUsage
 
             string fallbackIdentity = _provider == Providers.Grok
                 ? "Signed-in Cursor / Grok account"
-                : (_provider == Providers.Antigravity ? "Google Antigravity account" : "Signed-in ChatGPT account");
+                : (_provider == Providers.Antigravity
+                    ? "Google Antigravity account"
+                    : (_provider == Providers.Claude ? "Signed-in Claude account" : "Signed-in ChatGPT account"));
             string subLine = "";
             if (!_hideEmails)
             {
@@ -1533,6 +1543,10 @@ namespace CodexUsage
             else if (_provider == Providers.Antigravity)
             {
                 BuildAntigravityUsageSections(stack, norm, extraBuckets, nowMs);
+            }
+            else if (_provider == Providers.Claude)
+            {
+                BuildClaudeUsageSections(stack, norm, extraBuckets, nowMs);
             }
             else
             {
@@ -1618,6 +1632,21 @@ namespace CodexUsage
                     ClosePage();
                 });
                 buttonBar = DialogHelpers.MakeRightButtonBar(refreshBtn, closeBtn, saveBtn, openAg, updBtn);
+            }
+            else if (_provider == Providers.Claude)
+            {
+                var closeBtn = UiControls.MakeButton("Close", _palette, ButtonVariant.Default, delegate { ClosePage(); });
+                var refreshBtn = UiControls.MakeButton("Refresh Live", _palette, ButtonVariant.Primary, delegate
+                {
+                    string accId = _account.id;
+                    var ignored = System.Threading.Tasks.Task.Run(async delegate
+                    {
+                        try { await _service.RefreshAccountAsync(accId).ConfigureAwait(false); } catch { }
+                    });
+                    GC.KeepAlive(ignored);
+                    ClosePage();
+                });
+                buttonBar = DialogHelpers.MakeRightButtonBar(refreshBtn, closeBtn, saveBtn);
             }
             else
             {
@@ -1905,6 +1934,83 @@ namespace CodexUsage
             stack.Children.Add(rlBox);
         }
 
+        private void BuildClaudeUsageSections(StackPanel stack, NormalizedRateWindows norm, List<RateLimitSnapshot> extraBuckets, long nowMs)
+        {
+            var rlBox = new Border
+            {
+                Background = _palette.BgSubtle,
+                BorderBrush = _palette.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(14),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            var rlStack = new StackPanel();
+            var hdr = new DockPanel();
+            var claudeLink = UiControls.MakeContentButton(
+                UiControls.MakeIconLabel(Icons.ExternalLink(_palette.Info, 11), "Claude Usage", _palette.Info, 11.5, FontWeights.Medium),
+                _palette, ButtonVariant.Ghost, delegate { DialogHelpers.OpenExternalUrl("https://claude.ai/settings/usage"); }, true);
+            DockPanel.SetDock(claudeLink, Dock.Right);
+            hdr.Children.Add(claudeLink);
+            hdr.Children.Add(UiControls.MakeText("RATE LIMIT WINDOWS", 11, _palette.TextMuted, FontWeights.SemiBold));
+            rlStack.Children.Add(hdr);
+
+            var winGrid = new Grid { Margin = new Thickness(0, 8, 0, 0) };
+            winGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            winGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            winGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var pTile = MakeWindowTile(norm.ShortWindow, "5-Hour Limit", nowMs);
+            Grid.SetColumn(pTile, 0);
+            winGrid.Children.Add(pTile);
+
+            var sTile = MakeWindowTile(norm.WeeklyWindow, "Weekly Limit", nowMs);
+            Grid.SetColumn(sTile, 2);
+            winGrid.Children.Add(sTile);
+            rlStack.Children.Add(winGrid);
+
+            AddExtraBucketRows(rlStack, extraBuckets);
+
+            rlBox.Child = rlStack;
+            stack.Children.Add(rlBox);
+        }
+
+        private void AddExtraBucketRows(StackPanel rlStack, List<RateLimitSnapshot> extraBuckets)
+        {
+            if (extraBuckets == null || extraBuckets.Count == 0) return;
+            var exHdr = UiControls.MakeText("ADDITIONAL MODEL BUCKETS", 11, _palette.TextMuted, FontWeights.SemiBold);
+            exHdr.Margin = new Thickness(0, 12, 0, 6);
+            rlStack.Children.Add(exHdr);
+            foreach (var bucket in extraBuckets)
+            {
+                var bNorm = Scoring.NormalizeWindows(bucket);
+                bool showUsed = string.Equals(_percentDisplay, "used", StringComparison.OrdinalIgnoreCase);
+                int? pVal = showUsed ? Scoring.GetUsedPercent(bNorm.ShortWindow) : Scoring.GetRemainingPercent(bNorm.ShortWindow);
+                int? sVal = showUsed ? Scoring.GetUsedPercent(bNorm.WeeklyWindow) : Scoring.GetRemainingPercent(bNorm.WeeklyWindow);
+                string word = showUsed ? "used" : "left";
+                var parts = new List<string>();
+                if (pVal.HasValue) parts.Add(string.Format("5h: {0}% {1}", pVal.Value, word));
+                if (sVal.HasValue) parts.Add(string.Format("Weekly: {0}% {1}", sVal.Value, word));
+
+                var rowB = new Border
+                {
+                    Background = _palette.BgSurface,
+                    BorderBrush = _palette.BorderSubtle,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(10, 7, 10, 7),
+                    Margin = new Thickness(0, 0, 0, 6)
+                };
+                var dp = new DockPanel();
+                var rightTb = UiControls.MakeText(string.Join(" · ", parts), 12, _palette.TextSecondary);
+                DockPanel.SetDock(rightTb, Dock.Right);
+                dp.Children.Add(rightTb);
+                dp.Children.Add(UiControls.MakeText(bucket.limitName ?? bucket.limitId, 12.5, _palette.TextPrimary, FontWeights.SemiBold));
+                rowB.Child = dp;
+                rlStack.Children.Add(rowB);
+            }
+        }
+
         private void BuildCodexUsageSections(
             StackPanel stack,
             RateLimitSnapshot rl,
@@ -1962,40 +2068,7 @@ namespace CodexUsage
             winGrid.Children.Add(sTile);
             rlStack.Children.Add(winGrid);
 
-            if (extraBuckets.Count > 0)
-            {
-                var exHdr = UiControls.MakeText("ADDITIONAL MODEL BUCKETS", 11, _palette.TextMuted, FontWeights.SemiBold);
-                exHdr.Margin = new Thickness(0, 12, 0, 6);
-                rlStack.Children.Add(exHdr);
-                foreach (var bucket in extraBuckets)
-                {
-                    var bNorm = Scoring.NormalizeWindows(bucket);
-                    bool showUsed = string.Equals(_percentDisplay, "used", StringComparison.OrdinalIgnoreCase);
-                    int? pVal = showUsed ? Scoring.GetUsedPercent(bNorm.ShortWindow) : Scoring.GetRemainingPercent(bNorm.ShortWindow);
-                    int? sVal = showUsed ? Scoring.GetUsedPercent(bNorm.WeeklyWindow) : Scoring.GetRemainingPercent(bNorm.WeeklyWindow);
-                    string word = showUsed ? "used" : "left";
-                    var parts = new List<string>();
-                    if (pVal.HasValue) parts.Add(string.Format("5h: {0}% {1}", pVal.Value, word));
-                    if (sVal.HasValue) parts.Add(string.Format("Weekly: {0}% {1}", sVal.Value, word));
-
-                    var rowB = new Border
-                    {
-                        Background = _palette.BgSurface,
-                        BorderBrush = _palette.BorderSubtle,
-                        BorderThickness = new Thickness(1),
-                        CornerRadius = new CornerRadius(8),
-                        Padding = new Thickness(10, 7, 10, 7),
-                        Margin = new Thickness(0, 0, 0, 6)
-                    };
-                    var dp = new DockPanel();
-                    var rightTb = UiControls.MakeText(string.Join(" · ", parts), 12, _palette.TextSecondary);
-                    DockPanel.SetDock(rightTb, Dock.Right);
-                    dp.Children.Add(rightTb);
-                    dp.Children.Add(UiControls.MakeText(bucket.limitName ?? bucket.limitId, 12.5, _palette.TextPrimary, FontWeights.SemiBold));
-                    rowB.Child = dp;
-                    rlStack.Children.Add(rowB);
-                }
-            }
+            AddExtraBucketRows(rlStack, extraBuckets);
 
             rlBox.Child = rlStack;
             stack.Children.Add(rlBox);
@@ -2485,6 +2558,11 @@ namespace CodexUsage
         private readonly Window _hostWindow;
         private Action _embeddedClose;
         private Border _embedHost;
+        private bool _checkedUpdatesInSettings;
+        private UpdateStage _lastSettingsUpdateStage = UpdateStage.Idle;
+        private TextBlock _settingsUpdateStatusTb;
+        private ColumnDefinition _settingsUpdateFillCol;
+        private ColumnDefinition _settingsUpdateRestCol;
 
         public SettingsDialog(
             Window owner,
@@ -2509,8 +2587,51 @@ namespace CodexUsage
                 _backupTab = Providers.Grok;
 
             _window = DialogHelpers.CreateStyledDialog(owner, "Settings & Backups · Quota Desk", 640, 560, palette);
-            _window.Closed += delegate { _closed = true; };
+            _window.Closed += delegate
+            {
+                _closed = true;
+                AppUpdater.StateChanged -= OnUpdaterStateChanged;
+            };
+            AppUpdater.StateChanged += OnUpdaterStateChanged;
             BuildLayout();
+        }
+
+        private void OnUpdaterStateChanged(UpdateState st)
+        {
+            if (_closed || st == null) return;
+            var owner = OwnerWindow;
+            if (owner == null) return;
+            var op = owner.Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (_closed) return;
+                if (st.Stage == UpdateStage.Checking || st.Stage == UpdateStage.Idle)
+                    _checkedUpdatesInSettings = true;
+
+                if (_activeTab != "general")
+                {
+                    _lastSettingsUpdateStage = st.Stage;
+                    return;
+                }
+
+                if (st.Stage == UpdateStage.Downloading && _lastSettingsUpdateStage == UpdateStage.Downloading)
+                {
+                    string pctText = st.DownloadPercent >= 0 ? (" " + st.DownloadPercent + "%") : "…";
+                    string ver = !string.IsNullOrEmpty(st.LatestVersion) ? (" v" + st.LatestVersion) : "";
+                    if (_settingsUpdateStatusTb != null)
+                        _settingsUpdateStatusTb.Text = "Downloading Quota Desk" + ver + "…" + pctText;
+                    if (_settingsUpdateFillCol != null && _settingsUpdateRestCol != null)
+                    {
+                        int pct = st.DownloadPercent >= 0 ? Math.Max(2, Math.Min(100, st.DownloadPercent)) : 35;
+                        _settingsUpdateFillCol.Width = new GridLength(pct, GridUnitType.Star);
+                        _settingsUpdateRestCol.Width = new GridLength(Math.Max(0, 100 - pct), GridUnitType.Star);
+                    }
+                    return;
+                }
+
+                _lastSettingsUpdateStage = st.Stage;
+                BuildLayout();
+            }));
+            GC.KeepAlive(op);
         }
 
         public void ShowDialog()
@@ -2523,6 +2644,7 @@ namespace CodexUsage
             _embeddedClose = delegate
             {
                 _closed = true;
+                AppUpdater.StateChanged -= OnUpdaterStateChanged;
                 if (onClosed != null) onClosed();
             };
             var content = _window.Content as UIElement;
@@ -2885,6 +3007,191 @@ namespace CodexUsage
             secStack.Children.Add(secDesc);
             secBox.Child = secStack;
             stack.Children.Add(secBox);
+
+            stack.Children.Add(BuildUpdatesSection());
+        }
+
+        private StackPanel BuildUpdatesSection()
+        {
+            _settingsUpdateStatusTb = null;
+            _settingsUpdateFillCol = null;
+            _settingsUpdateRestCol = null;
+
+            var wrap = new StackPanel { Margin = new Thickness(0, 16, 0, 0) };
+            var hdr = UiControls.MakeText("UPDATES", 11, _palette.TextMuted, FontWeights.SemiBold);
+            hdr.Margin = new Thickness(0, 0, 0, 10);
+            wrap.Children.Add(hdr);
+
+            var st = AppUpdater.GetCurrentState();
+            _lastSettingsUpdateStage = st.Stage;
+            string ver = !string.IsNullOrEmpty(st.LatestVersion) ? (" v" + st.LatestVersion) : "";
+
+            string statusText;
+            SolidColorBrush statusColor = _palette.TextSecondary;
+            if (st.Stage == UpdateStage.Checking)
+            {
+                statusText = "Checking GitHub for a newer release…";
+            }
+            else if (st.Stage == UpdateStage.Available)
+            {
+                statusText = "Update" + ver + " is available to download.";
+                statusColor = _palette.Info;
+            }
+            else if (st.Stage == UpdateStage.Downloading)
+            {
+                string pctText = st.DownloadPercent >= 0 ? (" " + st.DownloadPercent + "%") : "…";
+                statusText = "Downloading Quota Desk" + ver + "…" + pctText;
+                statusColor = _palette.Info;
+            }
+            else if (st.Stage == UpdateStage.Installing)
+            {
+                statusText = "Installing Quota Desk" + ver + " in the background…";
+                statusColor = _palette.Accent;
+            }
+            else if (st.Stage == UpdateStage.ReadyToRestart)
+            {
+                statusText = "Quota Desk" + ver + " is installed. Restart to open the new app.";
+                statusColor = _palette.Accent;
+            }
+            else if (st.Stage == UpdateStage.Error)
+            {
+                statusText = !string.IsNullOrEmpty(st.ErrorMessage) ? ("Update failed: " + st.ErrorMessage) : "Update failed.";
+                statusColor = _palette.Danger;
+            }
+            else
+            {
+                statusText = _checkedUpdatesInSettings
+                    ? "You are on the latest version."
+                    : "Automatically checks GitHub Releases on launch.";
+            }
+
+            var box = new Border
+            {
+                Background = _palette.BgSubtle,
+                BorderBrush = st.Stage == UpdateStage.ReadyToRestart ? _palette.AccentBorder : _palette.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(14, 12, 14, 12)
+            };
+
+            var boxStack = new StackPanel();
+            var topDock = new DockPanel { LastChildFill = true };
+
+            var btnWrap = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            Button actionBtn = null;
+            if (st.Stage == UpdateStage.Available)
+            {
+                actionBtn = UiControls.MakeButton("Download update", _palette, ButtonVariant.Primary, delegate
+                {
+                    var ignored = AppUpdater.DownloadAndInstallAsync();
+                    GC.KeepAlive(ignored);
+                }, true);
+            }
+            else if (st.Stage == UpdateStage.Downloading)
+            {
+                actionBtn = UiControls.MakeButton("Downloading…", _palette, ButtonVariant.Default, delegate { }, true);
+                actionBtn.IsEnabled = false;
+            }
+            else if (st.Stage == UpdateStage.Installing)
+            {
+                actionBtn = UiControls.MakeButton("Installing…", _palette, ButtonVariant.Default, delegate { }, true);
+                actionBtn.IsEnabled = false;
+            }
+            else if (st.Stage == UpdateStage.ReadyToRestart)
+            {
+                actionBtn = UiControls.MakeButton("Restart to update", _palette, ButtonVariant.Primary, delegate
+                {
+                    try
+                    {
+                        AppUpdater.RestartToUpdate();
+                        Application.Current.Shutdown();
+                    }
+                    catch (Exception ex)
+                    {
+                        ShowSettingsNotice(ex.Message, true);
+                    }
+                }, true);
+            }
+            else if (st.Stage == UpdateStage.Checking)
+            {
+                actionBtn = UiControls.MakeButton("Checking…", _palette, ButtonVariant.Default, delegate { }, true);
+                actionBtn.IsEnabled = false;
+            }
+            else if (st.Stage == UpdateStage.Error)
+            {
+                actionBtn = UiControls.MakeButton("Retry update", _palette, ButtonVariant.Danger, delegate
+                {
+                    if (!string.IsNullOrEmpty(st.AssetUrl))
+                    {
+                        var ignored = AppUpdater.DownloadAndInstallAsync();
+                        GC.KeepAlive(ignored);
+                    }
+                    else
+                    {
+                        var ignored = AppUpdater.CheckForUpdatesAsync(true);
+                        GC.KeepAlive(ignored);
+                    }
+                }, true);
+            }
+            else
+            {
+                actionBtn = UiControls.MakeButton("Check for updates", _palette, ButtonVariant.Default, delegate
+                {
+                    _checkedUpdatesInSettings = true;
+                    var ignored = AppUpdater.CheckForUpdatesAsync(true);
+                    GC.KeepAlive(ignored);
+                }, true);
+            }
+
+            if (actionBtn != null)
+            {
+                actionBtn.Margin = new Thickness(8, 2, 0, 2);
+                btnWrap.Children.Add(actionBtn);
+            }
+            DockPanel.SetDock(btnWrap, Dock.Right);
+            topDock.Children.Add(btnWrap);
+
+            var infoStack = new StackPanel();
+            infoStack.Children.Add(UiControls.MakeText("Quota Desk v" + AppRelease.Version, 13, _palette.TextPrimary, FontWeights.SemiBold));
+            _settingsUpdateStatusTb = UiControls.MakeText(statusText, 12, statusColor);
+            _settingsUpdateStatusTb.TextWrapping = TextWrapping.Wrap;
+            _settingsUpdateStatusTb.Margin = new Thickness(0, 4, 0, 0);
+            infoStack.Children.Add(_settingsUpdateStatusTb);
+            topDock.Children.Add(infoStack);
+
+            boxStack.Children.Add(topDock);
+
+            if (st.Stage == UpdateStage.Downloading || st.Stage == UpdateStage.Installing)
+            {
+                int pct = st.Stage == UpdateStage.Installing
+                    ? 100
+                    : (st.DownloadPercent >= 0 ? Math.Max(2, Math.Min(100, st.DownloadPercent)) : 35);
+                var track = new Border
+                {
+                    Height = 4,
+                    CornerRadius = new CornerRadius(2),
+                    Background = _palette.BgApp,
+                    Margin = new Thickness(0, 10, 0, 0)
+                };
+                var barGrid = new Grid();
+                _settingsUpdateFillCol = new ColumnDefinition { Width = new GridLength(pct, GridUnitType.Star) };
+                _settingsUpdateRestCol = new ColumnDefinition { Width = new GridLength(Math.Max(0, 100 - pct), GridUnitType.Star) };
+                barGrid.ColumnDefinitions.Add(_settingsUpdateFillCol);
+                barGrid.ColumnDefinitions.Add(_settingsUpdateRestCol);
+                var fill = new Border
+                {
+                    Background = st.Stage == UpdateStage.Installing ? _palette.Accent : _palette.Info,
+                    CornerRadius = new CornerRadius(2)
+                };
+                Grid.SetColumn(fill, 0);
+                barGrid.Children.Add(fill);
+                track.Child = barGrid;
+                boxStack.Children.Add(track);
+            }
+
+            box.Child = boxStack;
+            wrap.Children.Add(box);
+            return wrap;
         }
 
         private void BuildToolsTab(StackPanel stack)
@@ -3001,12 +3308,12 @@ namespace CodexUsage
             };
 
             var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             var left = new StackPanel
             {
-                Margin = new Thickness(0, 0, 12, 0),
+                Margin = new Thickness(0, 0, 0, 8),
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -3031,10 +3338,10 @@ namespace CodexUsage
             subTb.ToolTip = sub;
             left.Children.Add(subTb);
 
-            Grid.SetColumn(left, 0);
+            Grid.SetRow(left, 0);
             grid.Children.Add(left);
 
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var btns = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             if (!found && spec != null)
             {
                 if (spec.SupportsOneClickInstall)
@@ -3046,7 +3353,7 @@ namespace CodexUsage
                         true, "Install via official script: " + spec.PowerShellCommand);
                     instBtn.MinWidth = 72;
                     instBtn.IsEnabled = !anyInstalling;
-                    instBtn.Margin = new Thickness(0, 0, 6, 0);
+                    instBtn.Margin = new Thickness(0, 0, 6, 2);
                     btns.Children.Add(instBtn);
                 }
                 else if (!string.IsNullOrEmpty(spec.DownloadPageUrl))
@@ -3057,7 +3364,7 @@ namespace CodexUsage
                         delegate { DialogHelpers.OpenExternalUrl(spec.DownloadPageUrl); },
                         true, "Open " + spec.DownloadPageUrl);
                     dlBtn.MinWidth = 76;
-                    dlBtn.Margin = new Thickness(0, 0, 6, 0);
+                    dlBtn.Margin = new Thickness(0, 0, 6, 2);
                     btns.Children.Add(dlBtn);
                 }
             }
@@ -3070,7 +3377,7 @@ namespace CodexUsage
                     RefreshStateAndRender();
                 }, true);
                 rst.IsEnabled = !anyInstalling;
-                rst.Margin = new Thickness(0, 0, 4, 0);
+                rst.Margin = new Thickness(0, 0, 4, 2);
                 btns.Children.Add(rst);
             }
             var chooseBtn = UiControls.MakeButton("Choose…", _palette, ButtonVariant.Default, delegate
@@ -3085,9 +3392,10 @@ namespace CodexUsage
             }, true);
             chooseBtn.MinWidth = 76;
             chooseBtn.IsEnabled = !anyInstalling;
+            chooseBtn.Margin = new Thickness(0, 0, 0, 2);
             btns.Children.Add(chooseBtn);
 
-            Grid.SetColumn(btns, 1);
+            Grid.SetRow(btns, 1);
             grid.Children.Add(btns);
 
             card.Child = grid;

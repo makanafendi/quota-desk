@@ -25,6 +25,8 @@ namespace CodexUsage
         public static readonly FontFamily UiFont = new FontFamily("Segoe UI Variable Text, Segoe UI");
         public static readonly FontFamily MonoFont = new FontFamily("Cascadia Code, Consolas, Courier New");
         private static readonly Dictionary<string, ControlTemplate> _btnTemplateCache = new Dictionary<string, ControlTemplate>();
+        private static readonly Dictionary<bool, ControlTemplate> _iconSegTemplateCache = new Dictionary<bool, ControlTemplate>();
+        private static readonly Dictionary<string, ControlTemplate> _segBtnTemplateCache = new Dictionary<string, ControlTemplate>();
         private static readonly Dictionary<bool, ControlTemplate> _textBoxTemplateCache = new Dictionary<bool, ControlTemplate>();
         private static readonly Dictionary<bool, ControlTemplate> _passwordBoxTemplateCache = new Dictionary<bool, ControlTemplate>();
         private static readonly Dictionary<bool, Style> _scrollBarStyleCache = new Dictionary<bool, Style>();
@@ -301,17 +303,22 @@ namespace CodexUsage
                     FocusVisualStyle = null
                 };
 
-                var tpl = new ControlTemplate(typeof(Button));
-                var bd = new FrameworkElementFactory(typeof(Border));
-                bd.Name = "bd";
-                bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
-                bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
-                var cp = new FrameworkElementFactory(typeof(ContentPresenter));
-                cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-                cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
-                bd.AppendChild(cp);
-                tpl.VisualTree = bd;
-                tpl.Seal();
+                ControlTemplate tpl;
+                if (!_iconSegTemplateCache.TryGetValue(isActive, out tpl))
+                {
+                    tpl = new ControlTemplate(typeof(Button));
+                    var bd = new FrameworkElementFactory(typeof(Border));
+                    bd.Name = "bd";
+                    bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
+                    bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+                    var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+                    cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+                    cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+                    bd.AppendChild(cp);
+                    tpl.VisualTree = bd;
+                    tpl.Seal();
+                    _iconSegTemplateCache[isActive] = tpl;
+                }
 
                 btn.Template = tpl;
                 btn.Click += delegate { onSelect(idx); };
@@ -738,27 +745,33 @@ namespace CodexUsage
                 ToolTip = label
             };
 
-            var tpl = new ControlTemplate(typeof(Button));
-            var bd = new FrameworkElementFactory(typeof(Border));
-            bd.Name = "bd";
-            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
-            bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
-            bd.SetValue(UIElement.ClipToBoundsProperty, true);
-            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
-            cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
-            cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
-            bd.AppendChild(cp);
-            tpl.VisualTree = bd;
-
-            if (!isActive)
+            string segKey = (palette.IsDark ? "D:" : "L:") + (isActive ? "1" : "0");
+            ControlTemplate tpl;
+            if (!_segBtnTemplateCache.TryGetValue(segKey, out tpl))
             {
-                var h = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-                h.Setters.Add(new Setter(Control.ForegroundProperty, palette.TextPrimary));
-                tpl.Triggers.Add(h);
-            }
+                tpl = new ControlTemplate(typeof(Button));
+                var bd = new FrameworkElementFactory(typeof(Border));
+                bd.Name = "bd";
+                bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
+                bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+                bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
+                bd.SetValue(UIElement.ClipToBoundsProperty, true);
+                var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+                cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
+                cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+                bd.AppendChild(cp);
+                tpl.VisualTree = bd;
 
-            tpl.Seal();
+                if (!isActive)
+                {
+                    var h = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+                    h.Setters.Add(new Setter(Control.ForegroundProperty, palette.TextPrimary));
+                    tpl.Triggers.Add(h);
+                }
+
+                tpl.Seal();
+                _segBtnTemplateCache[segKey] = tpl;
+            }
             btn.Template = tpl;
             btn.Click += onClick;
             return btn;

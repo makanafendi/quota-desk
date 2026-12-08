@@ -15,8 +15,8 @@ using System.Windows.Media;
 [assembly: AssemblyTitle("Quota Desk")]
 [assembly: AssemblyDescription("Quota Desk")]
 [assembly: AssemblyProduct("Quota Desk")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace CodexUsage
 {
@@ -24,6 +24,16 @@ namespace CodexUsage
     {
         private const string MutexName = "Local\\UsageCheckerNativeSingleInstanceMutex";
         public const string AppUserModelId = "UsageChecker.App";
+        private static Mutex _singleInstanceMutex;
+
+        public static void ReleaseSingleInstanceMutex()
+        {
+            var m = _singleInstanceMutex;
+            if (m == null) return;
+            _singleInstanceMutex = null;
+            try { m.ReleaseMutex(); } catch { }
+            try { m.Dispose(); } catch { }
+        }
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         private static extern int SetCurrentProcessExplicitAppUserModelID(string AppID);
@@ -150,6 +160,16 @@ namespace CodexUsage
             try { SetCurrentProcessExplicitAppUserModelID(AppUserModelId); } catch { }
             try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; } catch { }
 
+            bool waitForMutex = false;
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    if (string.Equals(args[i], "--wait-mutex", StringComparison.Ordinal))
+                        waitForMutex = true;
+                }
+            }
+
             string overrideDir = Environment.GetEnvironmentVariable("CODEX_USAGE_DATA_DIR");
             bool skipInitialRefresh = string.Equals(
                 Environment.GetEnvironmentVariable("CODEX_USAGE_SKIP_LAUNCH_REFRESH"),
@@ -157,20 +177,36 @@ namespace CodexUsage
                 StringComparison.Ordinal);
 
             bool useSingleInstance = string.IsNullOrEmpty(overrideDir);
-            Mutex mutex = null;
 
             if (useSingleInstance)
             {
                 bool createdNew;
-                mutex = new Mutex(true, MutexName, out createdNew);
+                var m = new Mutex(true, MutexName, out createdNew);
+                if (!createdNew && waitForMutex)
+                {
+                    try
+                    {
+                        if (m.WaitOne(5000)) createdNew = true;
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        createdNew = true;
+                    }
+                }
                 if (!createdNew)
                 {
                     BringExistingInstanceToFront();
-                    mutex.Dispose();
+                    m.Dispose();
                     return 0;
                 }
+                _singleInstanceMutex = m;
+                AppUpdater.BeforeRestartCallback = ReleaseSingleInstanceMutex;
 
-                var sweepTask = Task.Run(delegate { NativeDpapiVault.CleanupOrphanedTempHomes(); });
+                var sweepTask = Task.Run(delegate
+                {
+                    NativeDpapiVault.CleanupOrphanedTempHomes();
+                    AppUpdater.CleanupOldUpdateArtifacts();
+                });
                 GC.KeepAlive(sweepTask);
             }
 
@@ -190,8 +226,6 @@ namespace CodexUsage
                 string grokAuthPath = string.IsNullOrEmpty(overrideDir) ? null : Path.Combine(overrideDir, "grok-auth.json");
                 var service = new AccountService(statePath, vault, backupDir, codexAuthPath, null, grokAuthPath);
                 service.Load();
-
-                RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
 
                 var app = new Application();
                 app.ShutdownMode = ShutdownMode.OnMainWindowClose;
@@ -221,11 +255,7 @@ namespace CodexUsage
             }
             finally
             {
-                if (mutex != null)
-                {
-                    try { mutex.ReleaseMutex(); } catch { }
-                    mutex.Dispose();
-                }
+                ReleaseSingleInstanceMutex();
             }
         }
     }

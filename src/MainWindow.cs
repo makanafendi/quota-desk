@@ -37,9 +37,28 @@ namespace CodexUsage
         private bool _syncingAntigravity;
         private long _lastActivatedCheckMs;
         private bool _updateCheckStarted;
-        private bool _updateDownloading;
-        private string _updateReadyPath;
+        private bool _updateBannerDismissed;
         private bool _updateNotified;
+        private UpdateStage _lastRenderedUpdateStage = UpdateStage.Idle;
+        private TextBlock _updateHeaderText;
+        private TextBlock _updateBannerTitle;
+        private ColumnDefinition _updateProgressFillCol;
+        private ColumnDefinition _updateProgressRestCol;
+        private readonly Dictionary<string, ControlTemplate> _providerTabTemplates = new Dictionary<string, ControlTemplate>();
+        private DashboardState _pendingRenderState;
+        private bool _renderScheduled;
+        private string _lastLayoutKey;
+
+        private sealed class ResponsiveLayout
+        {
+            public double Width;
+            public bool HeaderTwoRow;
+            public bool CompactTabs;
+            public bool StripStacked;
+            public bool ListStacked;
+            public int CardCols;
+            public string Key;
+        }
 
         public MainWindow(AccountService service, bool skipInitialRefresh = false)
         {
@@ -50,8 +69,8 @@ namespace CodexUsage
             Title = "Quota Desk";
             Width = 1000;
             Height = 620;
-            MinWidth = 960;
-            MinHeight = 560;
+            MinWidth = 520;
+            MinHeight = 460;
             ResizeMode = ResizeMode.CanResize;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ApplySavedWindowBounds();
@@ -151,6 +170,7 @@ namespace CodexUsage
             };
             KeyDown += OnMainKeyDown;
             Loaded += OnMainLoaded;
+            SizeChanged += OnMainSizeChanged;
             Activated += OnMainActivated;
             SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
             Closing += delegate
@@ -176,10 +196,12 @@ namespace CodexUsage
                 _autoRefreshTimer.Stop();
                 SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
                 _service.StateChanged -= OnServiceStateChanged;
+                AppUpdater.StateChanged -= OnUpdaterStateChanged;
                 _service.CancelAllLoginsSync();
             };
 
             _service.StateChanged += OnServiceStateChanged;
+            AppUpdater.StateChanged += OnUpdaterStateChanged;
         }
 
         private void OnSystemPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
@@ -217,8 +239,8 @@ namespace CodexUsage
                 bool savedMax;
                 _service.GetSavedWindowBounds(out savedW, out savedH, out savedMax);
                 var work = SystemParameters.WorkArea;
-                double maxW = Math.Max(MinWidth, work.Width - 24);
-                double maxH = Math.Max(MinHeight, work.Height - 24);
+                double maxW = Math.Max(420, work.Width - 24);
+                double maxH = Math.Max(360, work.Height - 24);
                 if (savedW.HasValue && savedW.Value >= MinWidth)
                     Width = Math.Min(savedW.Value, maxW);
                 if (savedH.HasValue && savedH.Value >= MinHeight)
@@ -349,40 +371,86 @@ namespace CodexUsage
 
         private void OnMainLoaded(object sender, RoutedEventArgs e)
         {
-            _state = _service.GetDashboardState();
+            _state = _service.GetDashboardState(true);
             ApplyThemeAndRender();
             UpdateClockCadence();
             _clockTimer.Start();
             UpdateAutoRefreshTimer();
             StartUpdateCheck();
 
-            if (!_skipInitialRefresh && _state.accounts != null)
+            var warmTask = _service.WarmBinaryCacheAsync().ContinueWith(delegate (Task<DashboardState> t)
             {
-                bool hasLiveAccounts = _state.accounts.Any(a =>
+                if (t.IsFaulted || t.IsCanceled || t.Result == null) return;
+                var fresh = t.Result;
+                var op = Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    string p = Providers.Normalize(a.provider);
-                    return (p == Providers.Codex && _state.codexBinary != null && _state.codexBinary.found) ||
-                           (p == Providers.Grok) ||
-                           (p == Providers.Antigravity && _state.antigravityBinary != null && _state.antigravityBinary.found) ||
-                           (p == Providers.Claude && _state.claudeBinary != null && _state.claudeBinary.found);
-                });
-                if (hasLiveAccounts)
-                {
-                    TriggerRefreshAllLive();
-                }
+                    if (_skipInitialRefresh || fresh.accounts == null) return;
+                    bool hasLiveAccounts = fresh.accounts.Any(a =>
+                    {
+                        string p = Providers.Normalize(a.provider);
+                        return (p == Providers.Codex && fresh.codexBinary != null && fresh.codexBinary.found) ||
+                               (p == Providers.Grok) ||
+                               (p == Providers.Antigravity && fresh.antigravityBinary != null && fresh.antigravityBinary.found) ||
+                               (p == Providers.Claude && fresh.claudeBinary != null && fresh.claudeBinary.found);
+                    });
+                    if (hasLiveAccounts)
+                    {
+                        TriggerRefreshAllLive();
+                    }
+                }));
+                GC.KeepAlive(op);
+            });
+            GC.KeepAlive(warmTask);
+        }
+
+        private void OnMainSizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            if (_state == null || !IsLoaded) return;
+            if (_pageLayer.Visibility == Visibility.Visible) return;
+            var layout = GetLayout();
+            if (!string.Equals(layout.Key, _lastLayoutKey, StringComparison.Ordinal))
+            {
+                RenderAll();
             }
         }
 
         private void OnServiceStateChanged(DashboardState next)
         {
-            var op = Dispatcher.BeginInvoke(new Action(delegate
+            _pendingRenderState = next;
+            if (_renderScheduled) return;
+            _renderScheduled = true;
+            var op = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
             {
-                _state = next;
+                _renderScheduled = false;
+                var latest = _pendingRenderState;
+                if (latest == null) return;
+                _state = latest;
                 ApplyThemeAndRender();
                 UpdateClockCadence();
                 UpdateAutoRefreshTimer();
             }));
             GC.KeepAlive(op);
+        }
+
+        private ResponsiveLayout GetLayout()
+        {
+            double w = ActualWidth > 1 ? ActualWidth : Width;
+            if (double.IsNaN(w) || w < 1) w = 1000;
+            bool compactTabs = w < 620;
+            bool headerTwoRow = w < 940;
+            bool stripStacked = w < 680;
+            bool listStacked = w < 760;
+            int cardCols = w >= 880 ? 3 : (w >= 580 ? 2 : 1);
+            return new ResponsiveLayout
+            {
+                Width = w,
+                HeaderTwoRow = headerTwoRow,
+                CompactTabs = compactTabs,
+                StripStacked = stripStacked,
+                ListStacked = listStacked,
+                CardCols = cardCols,
+                Key = string.Format("{0}:{1}:{2}:{3}:{4}", headerTwoRow, compactTabs, stripStacked, listStacked, cardCols)
+            };
         }
 
         private void UpdateAutoRefreshTimer()
@@ -826,14 +894,20 @@ namespace CodexUsage
         private void RenderAll()
         {
             if (_state == null) return;
-            RenderHeader();
-            RenderMainBody();
+            var layout = GetLayout();
+            _lastLayoutKey = layout.Key;
+            _mainContent.Margin = layout.CompactTabs
+                ? new Thickness(12, 12, 12, 14)
+                : new Thickness(18, 14, 18, 16);
+            RenderHeader(layout);
+            RenderMainBody(layout);
         }
 
-        private void RenderHeader()
+        private void RenderHeader(ResponsiveLayout layout)
         {
             _headerBorder.Background = _palette.BgHeader;
             _headerBorder.BorderBrush = _palette.BorderSubtle;
+            _headerBorder.Padding = new Thickness(layout.CompactTabs ? 12 : 18, 10, layout.CompactTabs ? 12 : 18, 10);
 
             long nowSec = JsonUtil.UnixNowSec();
             string prov = ActiveProvider;
@@ -845,21 +919,19 @@ namespace CodexUsage
                 ? grokAccs
                 : (prov == Providers.Antigravity ? agAccs : (prov == Providers.Claude ? claudeAccs : codexAccs));
 
-            var inner = new DockPanel { MaxWidth = 1240 };
             bool hideEmails = HideEmails;
             bool isRefreshingTab = activeTabAccs.Any(a => a.status == "refreshing") ||
                 (prov == Providers.Antigravity && _syncingAntigravity);
             bool showQuickImportCodex = prov == Providers.Codex && _state.activeCodex != null && _state.activeCodex.exists && string.IsNullOrEmpty(_state.activeCodex.matchedAccountId);
             bool showQuickImportGrok = prov == Providers.Grok && _state.activeGrok != null && _state.activeGrok.exists && string.IsNullOrEmpty(_state.activeGrok.matchedAccountId);
 
-            var rightControls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var rightControls = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
             if (activeTabAccs.Count > 0)
             {
-                if (prov != Providers.Antigravity)
-                {
-                    rightControls.Children.Add(MakeSortDropdown());
-                }
+                var sortBtn = MakeSortDropdown();
+                sortBtn.Margin = new Thickness(0, 2, 6, 2);
+                rightControls.Children.Add(sortBtn);
 
                 int viewIdx = _state.settings.viewMode == "grid" ? 1 : 0;
                 var viewSeg = UiControls.MakeIconSegmentedSwitch(
@@ -871,10 +943,12 @@ namespace CodexUsage
                     new[] { "Compact list view", "Cards view" },
                     viewIdx, _palette,
                     delegate (int idx) { _service.UpdateSettings(s => s.viewMode = (idx == 1 ? "grid" : "table")); });
-                viewSeg.Margin = new Thickness(0, 0, 8, 0);
+                viewSeg.Margin = new Thickness(0, 2, 8, 2);
                 rightControls.Children.Add(viewSeg);
 
-                rightControls.Children.Add(MakeHeaderSeparator());
+                var sep = MakeHeaderSeparator();
+                sep.Margin = new Thickness(0, 2, 8, 2);
+                rightControls.Children.Add(sep);
             }
 
             if (_state.accounts.Count > 0)
@@ -887,7 +961,7 @@ namespace CodexUsage
                     false,
                     hideEmails ? "Emails hidden (share-safe) · click to show" : "Emails visible · click to hide",
                     32);
-                eyeBtn.Margin = new Thickness(0, 0, 6, 0);
+                eyeBtn.Margin = new Thickness(0, 2, 6, 2);
                 rightControls.Children.Add(eyeBtn);
             }
 
@@ -897,7 +971,7 @@ namespace CodexUsage
                 var imp = UiControls.MakeContentButton(
                     UiControls.MakeIconLabel(Icons.Download(_palette.Info, 13), "Import", _palette.Info, 12.5, FontWeights.Medium),
                     _palette, ButtonVariant.Info, delegate { HandleImportActive(prov); }, false, impTip);
-                imp.Margin = new Thickness(0, 0, 6, 0);
+                imp.Margin = new Thickness(0, 2, 6, 2);
                 rightControls.Children.Add(imp);
             }
 
@@ -913,7 +987,7 @@ namespace CodexUsage
                 _palette, ButtonVariant.Default, delegate { TriggerRefreshActiveTab(); },
                 false, prov == Providers.Antigravity ? "Sync live Antigravity quota (F5)" : (prov == Providers.Claude ? "Sync Claude quota (F5)" : "Refresh active tab (F5)"), 32);
             refBtn.IsEnabled = !isRefreshingTab && canRefreshTab;
-            refBtn.Margin = new Thickness(0, 0, 6, 0);
+            refBtn.Margin = new Thickness(0, 2, 6, 2);
             rightControls.Children.Add(refBtn);
 
             string addTip = prov == Providers.Antigravity
@@ -924,22 +998,43 @@ namespace CodexUsage
             var addBtn = UiControls.MakeContentButton(
                 UiControls.MakeIconLabel(Icons.Plus(_palette.PrimaryBtnFg, 12), "Add", _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
                 _palette, ButtonVariant.Primary, delegate { OpenAddDialog(null); }, false, addTip);
-            addBtn.Margin = new Thickness(0, 0, 4, 0);
+            addBtn.Margin = new Thickness(0, 2, 4, 2);
             rightControls.Children.Add(addBtn);
+
+            _updateHeaderText = null;
+            var updatePill = MakeUpdateHeaderControl(AppUpdater.GetCurrentState(), layout);
+            if (updatePill != null)
+            {
+                updatePill.Margin = new Thickness(0, 2, 4, 2);
+                rightControls.Children.Add(updatePill);
+            }
 
             var setBtn = UiControls.MakeContentButton(
                 Icons.Settings(_palette.TextSecondary, 15),
                 _palette, ButtonVariant.Ghost, delegate { OpenSettingsDialog(); },
                 false, "Settings & Backups (Ctrl+,)", 32);
+            setBtn.Margin = new Thickness(0, 2, 0, 2);
             rightControls.Children.Add(setBtn);
 
-            DockPanel.SetDock(rightControls, Dock.Right);
-            inner.Children.Add(rightControls);
+            var tabsBar = MakeProviderTabs(codexAccs, grokAccs, agAccs, claudeAccs, nowSec, layout);
 
-            var tabsBar = MakeProviderTabs(codexAccs, grokAccs, agAccs, claudeAccs, nowSec);
-            inner.Children.Add(tabsBar);
-
-            _headerBorder.Child = inner;
+            if (layout.HeaderTwoRow)
+            {
+                var stacked = new StackPanel { MaxWidth = 1240 };
+                stacked.Children.Add(tabsBar);
+                rightControls.Margin = new Thickness(0, 6, 0, 0);
+                rightControls.HorizontalAlignment = HorizontalAlignment.Left;
+                stacked.Children.Add(rightControls);
+                _headerBorder.Child = stacked;
+            }
+            else
+            {
+                var inner = new DockPanel { MaxWidth = 1240 };
+                DockPanel.SetDock(rightControls, Dock.Right);
+                inner.Children.Add(rightControls);
+                inner.Children.Add(tabsBar);
+                _headerBorder.Child = inner;
+            }
         }
 
         private Border MakeHeaderSeparator()
@@ -959,7 +1054,8 @@ namespace CodexUsage
             List<AccountRecord> grokAccs,
             List<AccountRecord> agAccs,
             List<AccountRecord> claudeAccs,
-            long nowSec)
+            long nowSec,
+            ResponsiveLayout layout)
         {
             var container = new Border
             {
@@ -968,13 +1064,14 @@ namespace CodexUsage
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(9),
                 Padding = new Thickness(2),
-                Height = 34,
+                MinHeight = 34,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Left
             };
 
-            var panel = new StackPanel { Orientation = Orientation.Horizontal };
+            var panel = new WrapPanel { Orientation = Orientation.Horizontal };
             string current = ActiveProvider;
+            bool compact = layout != null && layout.CompactTabs;
 
             int codexReady = Scoring.CountReadyAccounts(codexAccs, nowSec);
             int grokReady = Scoring.CountReadyAccounts(grokAccs, nowSec);
@@ -988,7 +1085,8 @@ namespace CodexUsage
                 current == Providers.Codex,
                 delegate { _service.UpdateSettings(s => s.activeProvider = Providers.Codex); },
                 "Codex / ChatGPT accounts (Ctrl+1)",
-                false));
+                false,
+                compact));
 
             panel.Children.Add(MakeProviderTabButton(
                 "Cursor / Grok",
@@ -997,7 +1095,8 @@ namespace CodexUsage
                 current == Providers.Grok,
                 delegate { _service.UpdateSettings(s => s.activeProvider = Providers.Grok); },
                 "Cursor & Grok X Subscription accounts (Ctrl+2)",
-                true));
+                true,
+                compact));
 
             panel.Children.Add(MakeProviderTabButton(
                 "Antigravity",
@@ -1006,7 +1105,8 @@ namespace CodexUsage
                 current == Providers.Antigravity,
                 delegate { _service.UpdateSettings(s => s.activeProvider = Providers.Antigravity); },
                 "Google Antigravity live quota sync (Ctrl+3)",
-                true));
+                true,
+                compact));
 
             panel.Children.Add(MakeProviderTabButton(
                 "Claude",
@@ -1015,7 +1115,8 @@ namespace CodexUsage
                 current == Providers.Claude,
                 delegate { _service.UpdateSettings(s => s.activeProvider = Providers.Claude); },
                 "Claude Pro or Max quota (Ctrl+4)",
-                true));
+                true,
+                compact));
 
             container.Child = panel;
             return container;
@@ -1028,11 +1129,12 @@ namespace CodexUsage
             bool isActive,
             RoutedEventHandler onClick,
             string tooltip,
-            bool addLeftGap)
+            bool addLeftGap,
+            bool compact)
         {
             var content = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             content.Children.Add(UiControls.MakeText(
-                label, 12.5,
+                label, compact ? 12 : 12.5,
                 isActive ? _palette.TextPrimary : _palette.TextSecondary,
                 isActive ? FontWeights.SemiBold : FontWeights.Medium));
 
@@ -1043,7 +1145,7 @@ namespace CodexUsage
                     Background = isActive ? _palette.BgSubtle : _palette.BgApp,
                     CornerRadius = new CornerRadius(5),
                     Padding = new Thickness(5, 1, 5, 1),
-                    Margin = new Thickness(6, 0, 0, 0),
+                    Margin = new Thickness(compact ? 4 : 6, 0, 0, 0),
                     VerticalAlignment = VerticalAlignment.Center,
                     Child = UiControls.MakeText(
                         badgeText, 10.5,
@@ -1057,35 +1159,41 @@ namespace CodexUsage
             {
                 Content = content,
                 Height = 28,
-                Padding = new Thickness(11, 0, 11, 0),
+                Padding = new Thickness(compact ? 8 : 11, 0, compact ? 8 : 11, 0),
                 Background = isActive ? _palette.BgSurface : Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand,
                 ToolTip = tooltip,
                 FocusVisualStyle = null
             };
-            if (addLeftGap) btn.Margin = new Thickness(2, 0, 0, 0);
+            btn.Margin = addLeftGap ? new Thickness(2, 1, 0, 1) : new Thickness(0, 1, 0, 1);
 
-            var tpl = new ControlTemplate(typeof(Button));
-            var bd = new FrameworkElementFactory(typeof(Border));
-            bd.Name = "bd";
-            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
-            bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
-            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
-            cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-            cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
-            bd.AppendChild(cp);
-            tpl.VisualTree = bd;
-
-            if (!isActive)
+            string tplKey = (_palette.IsDark ? "D:" : "L:") + (isActive ? "1" : "0");
+            ControlTemplate tpl;
+            if (!_providerTabTemplates.TryGetValue(tplKey, out tpl))
             {
-                var hoverTrig = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-                hoverTrig.Setters.Add(new Setter(Border.BackgroundProperty, _palette.BgSubtleHover, "bd"));
-                tpl.Triggers.Add(hoverTrig);
-            }
+                tpl = new ControlTemplate(typeof(Button));
+                var bd = new FrameworkElementFactory(typeof(Border));
+                bd.Name = "bd";
+                bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
+                bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+                bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
+                var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+                cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+                cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+                bd.AppendChild(cp);
+                tpl.VisualTree = bd;
 
-            tpl.Seal();
+                if (!isActive)
+                {
+                    var hoverTrig = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+                    hoverTrig.Setters.Add(new Setter(Border.BackgroundProperty, _palette.BgSubtleHover, "bd"));
+                    tpl.Triggers.Add(hoverTrig);
+                }
+
+                tpl.Seal();
+                _providerTabTemplates[tplKey] = tpl;
+            }
 
             btn.Template = tpl;
             btn.Click += onClick;
@@ -1167,97 +1275,356 @@ namespace CodexUsage
             return sortBtn;
         }
 
+        private void OnUpdaterStateChanged(UpdateState st)
+        {
+            if (st == null) return;
+            var op = Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (st.Stage == UpdateStage.Available && _lastRenderedUpdateStage != UpdateStage.Available)
+                {
+                    _updateBannerDismissed = false;
+                }
+                else if (st.Stage == UpdateStage.ReadyToRestart && _lastRenderedUpdateStage != UpdateStage.ReadyToRestart)
+                {
+                    _updateBannerDismissed = false;
+                    if (!_updateNotified)
+                    {
+                        _updateNotified = true;
+                        ShowToast("Update installed. Click Restart to update to launch v" + (st.LatestVersion ?? "new") + ".", false);
+                    }
+                }
+                else if (st.Stage == UpdateStage.Downloading && _lastRenderedUpdateStage == UpdateStage.Downloading)
+                {
+                    UpdateLiveDownloadProgress(st);
+                    return;
+                }
+
+                _lastRenderedUpdateStage = st.Stage;
+                if (_pageLayer.Visibility != Visibility.Visible) RenderAll();
+            }));
+            GC.KeepAlive(op);
+        }
+
+        private void UpdateLiveDownloadProgress(UpdateState st)
+        {
+            string pctText = st.DownloadPercent >= 0 ? (st.DownloadPercent + "%") : "…";
+            if (_updateHeaderText != null)
+                _updateHeaderText.Text = st.DownloadPercent >= 0 ? ("↓ " + pctText) : "Downloading…";
+            if (_updateBannerTitle != null)
+            {
+                string ver = !string.IsNullOrEmpty(st.LatestVersion) ? (" v" + st.LatestVersion) : "";
+                _updateBannerTitle.Text = "Downloading Quota Desk" + ver + "… " + pctText;
+            }
+            if (_updateProgressFillCol != null && _updateProgressRestCol != null)
+            {
+                int pct = st.DownloadPercent >= 0 ? Math.Max(2, Math.Min(100, st.DownloadPercent)) : 35;
+                _updateProgressFillCol.Width = new GridLength(pct, GridUnitType.Star);
+                _updateProgressRestCol.Width = new GridLength(Math.Max(0, 100 - pct), GridUnitType.Star);
+            }
+        }
+
+        private FrameworkElement MakeUpdateHeaderControl(UpdateState st, ResponsiveLayout layout)
+        {
+            if (st == null) return null;
+            string ver = !string.IsNullOrEmpty(st.LatestVersion) ? (" v" + st.LatestVersion) : "";
+
+            if (st.Stage == UpdateStage.Available)
+            {
+                string lbl = layout != null && layout.CompactTabs ? "Update" : ("Update" + ver);
+                return UiControls.MakeContentButton(
+                    UiControls.MakeIconLabel(Icons.Download(_palette.Info, 12), lbl, _palette.Info, 12, FontWeights.SemiBold),
+                    _palette, ButtonVariant.Info,
+                    delegate { TriggerUpdateDownloadAndInstall(); },
+                    true,
+                    "Download & install Quota Desk" + ver);
+            }
+            if (st.Stage == UpdateStage.Downloading)
+            {
+                string pct = st.DownloadPercent >= 0 ? ("↓ " + st.DownloadPercent + "%") : "Downloading…";
+                _updateHeaderText = UiControls.MakeText(pct, 12, _palette.Info, FontWeights.SemiBold);
+                var pill = new Border
+                {
+                    Background = _palette.InfoSoft,
+                    BorderBrush = _palette.Info,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(7),
+                    Padding = new Thickness(9, 0, 9, 0),
+                    Height = 28,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = "Downloading Quota Desk" + ver + "…",
+                    Child = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Children = { _updateHeaderText }
+                    }
+                };
+                return pill;
+            }
+            if (st.Stage == UpdateStage.Installing)
+            {
+                var instPill = new Border
+                {
+                    Background = _palette.AccentBg,
+                    BorderBrush = _palette.AccentBorder,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(7),
+                    Padding = new Thickness(9, 0, 9, 0),
+                    Height = 28,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = "Installing Quota Desk" + ver + " in the background…",
+                    Child = UiControls.MakeIconLabel(Icons.Refresh(_palette.Accent, 11), "Installing…", _palette.Accent, 12, FontWeights.SemiBold)
+                };
+                return instPill;
+            }
+            if (st.Stage == UpdateStage.ReadyToRestart)
+            {
+                return UiControls.MakeContentButton(
+                    UiControls.MakeIconLabel(Icons.Refresh(_palette.PrimaryBtnFg, 11), "Restart to update", _palette.PrimaryBtnFg, 12, FontWeights.SemiBold),
+                    _palette, ButtonVariant.Primary,
+                    delegate { TriggerRestartToUpdate(); },
+                    true,
+                    "Close this app and launch Quota Desk" + ver);
+            }
+            if (st.Stage == UpdateStage.Error)
+            {
+                return UiControls.MakeContentButton(
+                    UiControls.MakeIconLabel(Icons.Refresh(_palette.Danger, 11), "Retry update", _palette.Danger, 12, FontWeights.SemiBold),
+                    _palette, ButtonVariant.Danger,
+                    delegate { TriggerUpdateDownloadAndInstall(); },
+                    true,
+                    !string.IsNullOrEmpty(st.ErrorMessage) ? st.ErrorMessage : "Retry update");
+            }
+            return null;
+        }
+
+        private void TriggerUpdateDownloadAndInstall()
+        {
+            var ignored = AppUpdater.DownloadAndInstallAsync();
+            GC.KeepAlive(ignored);
+        }
+
+        private void TriggerRestartToUpdate()
+        {
+            try
+            {
+                AppUpdater.RestartToUpdate();
+                Application.Current.Shutdown();
+            }
+            catch (Exception ex)
+            {
+                ShowToast(ex.Message, true);
+            }
+        }
+
         private void StartUpdateCheck()
         {
             if (_updateCheckStarted) return;
             _updateCheckStarted = true;
             var ignored = Task.Run(async delegate
             {
-                try
-                {
-                    string path = await AppUpdater.CheckAndDownloadAsync(delegate
-                    {
-                        var starting = Dispatcher.BeginInvoke(new Action(delegate
-                        {
-                            _updateDownloading = true;
-                            if (_pageLayer.Visibility != Visibility.Visible) RenderAll();
-                        }));
-                        GC.KeepAlive(starting);
-                    }).ConfigureAwait(false);
-
-                    var done = Dispatcher.BeginInvoke(new Action(delegate
-                    {
-                        _updateDownloading = false;
-                        _updateReadyPath = path;
-                        if (!string.IsNullOrEmpty(path) && !_updateNotified)
-                        {
-                            _updateNotified = true;
-                            ShowToast("Update ready. Restart to install it.", false);
-                        }
-                        if (_pageLayer.Visibility != Visibility.Visible) RenderAll();
-                    }));
-                    GC.KeepAlive(done);
-                }
-                catch
-                {
-                    var failed = Dispatcher.BeginInvoke(new Action(delegate { _updateDownloading = false; }));
-                    GC.KeepAlive(failed);
-                }
+                try { await AppUpdater.CheckForUpdatesAsync(false).ConfigureAwait(false); }
+                catch { }
             });
             GC.KeepAlive(ignored);
         }
 
         private void AddUpdateBanner()
         {
-            if (!_updateDownloading && string.IsNullOrEmpty(_updateReadyPath)) return;
+            _updateBannerTitle = null;
+            _updateProgressFillCol = null;
+            _updateProgressRestCol = null;
 
-            var row = new Grid();
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            string message = string.IsNullOrEmpty(_updateReadyPath)
-                ? "Downloading update…"
-                : "An update has been downloaded.";
-            var text = UiControls.MakeText(message, 13, _palette.TextPrimary, FontWeights.SemiBold);
-            text.VerticalAlignment = VerticalAlignment.Center;
-            text.TextWrapping = TextWrapping.Wrap;
-            text.Margin = new Thickness(0, 0, 16, 0);
-            Grid.SetColumn(text, 0);
-            row.Children.Add(text);
-
-            if (!string.IsNullOrEmpty(_updateReadyPath))
+            var st = AppUpdater.GetCurrentState();
+            _lastRenderedUpdateStage = st.Stage;
+            if (_updateBannerDismissed) return;
+            if (st.Stage != UpdateStage.Available &&
+                st.Stage != UpdateStage.Downloading &&
+                st.Stage != UpdateStage.Installing &&
+                st.Stage != UpdateStage.ReadyToRestart &&
+                st.Stage != UpdateStage.Error)
             {
-                var restart = UiControls.MakeButton("Restart to update", _palette, ButtonVariant.Primary, delegate
+                return;
+            }
+
+            string ver = !string.IsNullOrEmpty(st.LatestVersion) ? (" v" + st.LatestVersion) : "";
+            string titleMsg;
+            string subMsg = null;
+            Brush bg = _palette.BgSurface;
+            Brush border = _palette.BorderStrong;
+            Brush accent = _palette.Accent;
+
+            if (st.Stage == UpdateStage.Available)
+            {
+                titleMsg = "Quota Desk" + ver + " is available.";
+                subMsg = "Download and install in the background, then restart when ready.";
+                bg = _palette.InfoSoft;
+                border = _palette.Info;
+                accent = _palette.Info;
+            }
+            else if (st.Stage == UpdateStage.Downloading)
+            {
+                string pctText = st.DownloadPercent >= 0 ? (" " + st.DownloadPercent + "%") : "…";
+                titleMsg = "Downloading Quota Desk" + ver + "…" + pctText;
+                subMsg = "Fetching installer package.";
+                bg = _palette.InfoSoft;
+                border = _palette.Info;
+                accent = _palette.Info;
+            }
+            else if (st.Stage == UpdateStage.Installing)
+            {
+                titleMsg = "Installing Quota Desk" + ver + "…";
+                subMsg = "Applying the update in the background. You can keep using the app.";
+                bg = _palette.AccentBg;
+                border = _palette.AccentBorder;
+                accent = _palette.Accent;
+            }
+            else if (st.Stage == UpdateStage.ReadyToRestart)
+            {
+                titleMsg = "Quota Desk" + ver + " is installed and ready.";
+                subMsg = "Restart now to close this version and open the new app.";
+                bg = _palette.AccentBg;
+                border = _palette.AccentBorder;
+                accent = _palette.Accent;
+            }
+            else
+            {
+                titleMsg = "Update failed" + (!string.IsNullOrEmpty(st.ErrorMessage) ? (": " + st.ErrorMessage) : ".");
+                subMsg = "Click Retry update to try again.";
+                bg = _palette.DangerSoft;
+                border = _palette.Danger;
+                accent = _palette.Danger;
+            }
+
+            var outerStack = new StackPanel();
+            var layout = GetLayout();
+            var topArea = new DockPanel { LastChildFill = true };
+
+            var actionWrap = new WrapPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            if (st.Stage == UpdateStage.Available)
+            {
+                var dlBtn = UiControls.MakeContentButton(
+                    UiControls.MakeIconLabel(Icons.Download(_palette.PrimaryBtnFg, 12), "Download update", _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
+                    _palette, ButtonVariant.Primary, delegate { TriggerUpdateDownloadAndInstall(); }, true);
+                dlBtn.Margin = new Thickness(0, 2, 6, 2);
+                actionWrap.Children.Add(dlBtn);
+
+                var hideBtn = UiControls.MakeButton("Later", _palette, ButtonVariant.Ghost, delegate
                 {
-                    try
-                    {
-                        AppUpdater.StartInstaller(_updateReadyPath);
-                        Application.Current.Shutdown();
-                    }
-                    catch (Exception ex)
-                    {
-                        ShowToast(ex.Message, true);
-                    }
-                });
-                restart.VerticalAlignment = VerticalAlignment.Center;
-                Grid.SetColumn(restart, 1);
-                row.Children.Add(restart);
+                    _updateBannerDismissed = true;
+                    RenderAll();
+                }, true);
+                hideBtn.Margin = new Thickness(0, 2, 0, 2);
+                actionWrap.Children.Add(hideBtn);
+            }
+            else if (st.Stage == UpdateStage.ReadyToRestart)
+            {
+                var restartBtn = UiControls.MakeContentButton(
+                    UiControls.MakeIconLabel(Icons.Refresh(_palette.PrimaryBtnFg, 12), "Restart to update", _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
+                    _palette, ButtonVariant.Primary, delegate { TriggerRestartToUpdate(); }, true);
+                restartBtn.Margin = new Thickness(0, 2, 0, 2);
+                actionWrap.Children.Add(restartBtn);
+            }
+            else if (st.Stage == UpdateStage.Error)
+            {
+                var retryBtn = UiControls.MakeButton("Retry update", _palette, ButtonVariant.Danger, delegate { TriggerUpdateDownloadAndInstall(); }, true);
+                retryBtn.Margin = new Thickness(0, 2, 6, 2);
+                actionWrap.Children.Add(retryBtn);
+
+                var hideBtn = UiControls.MakeButton("Dismiss", _palette, ButtonVariant.Ghost, delegate
+                {
+                    _updateBannerDismissed = true;
+                    RenderAll();
+                }, true);
+                hideBtn.Margin = new Thickness(0, 2, 0, 2);
+                actionWrap.Children.Add(hideBtn);
+            }
+
+            var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            _updateBannerTitle = UiControls.MakeText(titleMsg, 13, _palette.TextPrimary, FontWeights.SemiBold);
+            _updateBannerTitle.TextWrapping = TextWrapping.Wrap;
+            textStack.Children.Add(_updateBannerTitle);
+            if (!string.IsNullOrEmpty(subMsg))
+            {
+                var subTb = UiControls.MakeText(subMsg, 11.5, _palette.TextSecondary);
+                subTb.TextWrapping = TextWrapping.Wrap;
+                subTb.Margin = new Thickness(0, 2, 0, 0);
+                textStack.Children.Add(subTb);
+            }
+
+            if (actionWrap.Children.Count > 0)
+            {
+                if (layout.StripStacked)
+                {
+                    var stacked = new StackPanel();
+                    stacked.Children.Add(textStack);
+                    actionWrap.Margin = new Thickness(0, 8, 0, 0);
+                    stacked.Children.Add(actionWrap);
+                    outerStack.Children.Add(stacked);
+                }
+                else
+                {
+                    DockPanel.SetDock(actionWrap, Dock.Right);
+                    actionWrap.Margin = new Thickness(12, 0, 0, 0);
+                    topArea.Children.Add(actionWrap);
+                    topArea.Children.Add(textStack);
+                    outerStack.Children.Add(topArea);
+                }
+            }
+            else
+            {
+                outerStack.Children.Add(textStack);
+            }
+
+            if (st.Stage == UpdateStage.Downloading || st.Stage == UpdateStage.Installing)
+            {
+                int pct = st.Stage == UpdateStage.Installing
+                    ? 100
+                    : (st.DownloadPercent >= 0 ? Math.Max(2, Math.Min(100, st.DownloadPercent)) : 35);
+
+                var track = new Border
+                {
+                    Height = 4,
+                    CornerRadius = new CornerRadius(2),
+                    Background = _palette.BgApp,
+                    Margin = new Thickness(0, 9, 0, 0),
+                    SnapsToDevicePixels = true
+                };
+                var barGrid = new Grid();
+                _updateProgressFillCol = new ColumnDefinition { Width = new GridLength(pct, GridUnitType.Star) };
+                _updateProgressRestCol = new ColumnDefinition { Width = new GridLength(Math.Max(0, 100 - pct), GridUnitType.Star) };
+                barGrid.ColumnDefinitions.Add(_updateProgressFillCol);
+                barGrid.ColumnDefinitions.Add(_updateProgressRestCol);
+                var fill = new Border
+                {
+                    Background = accent,
+                    CornerRadius = new CornerRadius(2)
+                };
+                Grid.SetColumn(fill, 0);
+                barGrid.Children.Add(fill);
+                track.Child = barGrid;
+                outerStack.Children.Add(track);
             }
 
             var banner = new Border
             {
-                Background = _palette.AccentBg,
-                BorderBrush = _palette.AccentBorder,
+                Background = bg,
+                BorderBrush = border,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(10),
                 Padding = new Thickness(14, 10, 14, 10),
                 Margin = new Thickness(0, 0, 0, 12),
-                Child = row
+                Child = outerStack
             };
             _mainContent.Children.Add(banner);
         }
 
-        private void RenderMainBody()
+        private void RenderMainBody(ResponsiveLayout layout)
         {
             _mainContent.Children.Clear();
             _countdownUpdaters.Clear();
@@ -1273,105 +1640,92 @@ namespace CodexUsage
 
             if (prov == Providers.Grok)
             {
-                RenderGrokTab(nowMs, nowSec);
+                RenderGrokTab(nowMs, nowSec, layout);
             }
             else if (prov == Providers.Antigravity)
             {
-                RenderAntigravityTab(nowMs, nowSec);
+                RenderAntigravityTab(nowMs, nowSec, layout);
             }
             else if (prov == Providers.Claude)
             {
-                RenderClaudeTab(nowMs, nowSec);
+                RenderClaudeTab(nowMs, nowSec, layout);
             }
             else
             {
-                RenderCodexTab(nowMs, nowSec);
+                RenderCodexTab(nowMs, nowSec, layout);
             }
         }
 
-        private void RenderClaudeTab(long nowMs, long nowSec)
+        private void RenderClaudeTab(long nowMs, long nowSec, ResponsiveLayout layout)
         {
-            if (_state.claudeBinary == null || !_state.claudeBinary.found)
+            if (_service.IsBinaryCacheWarm && (_state.claudeBinary == null || !_state.claudeBinary.found))
             {
                 AddAlertBanner(
-                    _state.claudeBinary != null ? _state.claudeBinary.error : "Claude Code was not found.",
+                    _state.claudeBinary != null && !string.IsNullOrEmpty(_state.claudeBinary.error)
+                        ? _state.claudeBinary.error
+                        : "Claude Code was not found.",
                     true);
             }
 
-            var accounts = Scoring.SortAccounts(
-                Scoring.FilterByProvider(_state.accounts, Providers.Claude),
-                _state.settings != null ? _state.settings.sortMode : "best",
-                nowSec);
-
-            if (accounts.Count == 0)
+            var claudeAccounts = Scoring.FilterByProvider(_state.accounts, Providers.Claude);
+            if (claudeAccounts.Count == 0)
             {
-                AddAlertBanner("No Claude account yet. Click Add to read the Claude login on this PC.", false);
+                RenderClaudeEmptyState(layout);
                 return;
             }
 
-            var header = new Grid { Margin = new Thickness(18, 8, 18, 4) };
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.2, GridUnitType.Star) });
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
-            AddToGrid(header, 0, UiControls.MakeText("Account", 11.5, _palette.TextMuted, FontWeights.SemiBold));
-            AddToGrid(header, 1, UiControls.MakeText("5-hour", 11.5, _palette.TextMuted, FontWeights.SemiBold));
-            AddToGrid(header, 2, UiControls.MakeText("Weekly", 11.5, _palette.TextMuted, FontWeights.SemiBold));
-            _mainContent.Children.Add(header);
+            var sorted = Scoring.SortAccounts(claudeAccounts, _state.settings.sortMode, nowSec);
+            var best = Scoring.PickBestAccount(claudeAccounts, nowSec);
+            string bestId = best != null ? best.Account.id : null;
 
-            foreach (var acc in accounts)
-            {
-                var rl = acc.snapshot != null ? acc.snapshot.rateLimits : null;
-                var row = new Border
-                {
-                    Background = _palette.BgSurface,
-                    BorderBrush = _palette.BorderSubtle,
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(12),
-                    Padding = new Thickness(14, 10, 14, 10),
-                    Margin = new Thickness(12, 4, 12, 4)
-                };
-                var g = new Grid();
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.2, GridUnitType.Star) });
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+            RenderBestStrip(claudeAccounts, best, null, Providers.Claude, nowMs, nowSec, layout);
 
-                var id = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-                id.Children.Add(UiControls.MakeDot(_palette.SwatchBrush(acc.color), 8));
-                var name = UiControls.MakeText(acc.label, 13.5, _palette.TextPrimary, FontWeights.SemiBold, false, true);
-                name.Margin = new Thickness(8, 0, 8, 0);
-                name.MaxWidth = 180;
-                id.Children.Add(name);
-                id.Children.Add(UiControls.MakePill(Scoring.FormatPlanLabel(acc.planType, Providers.Claude), _palette.BgSubtle, _palette.TextSecondary));
-                AddToGrid(g, 0, id);
-                AddToGrid(g, 1, MakeInlineMeter(rl != null ? rl.primary : null, nowMs));
-                AddToGrid(g, 2, MakeInlineMeter(rl != null ? rl.secondary : null, nowMs));
+            if (_state.settings.viewMode == "grid")
+                RenderCompactCards(sorted, null, bestId, Providers.Claude, nowMs, layout);
+            else
+                RenderCompactList(sorted, null, bestId, Providers.Claude, nowMs, layout);
 
-                bool refreshing = acc.status == "refreshing";
-                var refresh = UiControls.MakeContentButton(
-                    refreshing ? (object)UiControls.MakeText("…", 12, _palette.TextSecondary) : Icons.Refresh(_palette.TextSecondary, 13),
-                    _palette, ButtonVariant.Ghost, delegate { TriggerRefreshOne(acc.id); }, true, "Refresh Claude quota", 28);
-                refresh.HorizontalAlignment = HorizontalAlignment.Right;
-                refresh.IsEnabled = !refreshing;
-                AddToGrid(g, 3, refresh);
-
-                row.Child = g;
-                _mainContent.Children.Add(row);
-            }
+            if (_state.settings.sortMode == "custom")
+                AddReorderHint();
         }
 
-        private void RenderCodexTab(long nowMs, long nowSec)
+        private void RenderClaudeEmptyState(ResponsiveLayout layout)
         {
-            if (_state.codexBinary == null || !_state.codexBinary.found)
+            bool claudeFound = _state.claudeBinary != null && _state.claudeBinary.found;
+            var buttons = new List<Button>();
+            if (claudeFound)
             {
-                AddAlertBanner(_state.codexBinary != null ? _state.codexBinary.error : "Codex CLI was not found.", true);
+                var syncBtn = UiControls.MakeContentButton(
+                    UiControls.MakeIconLabel(Icons.Refresh(_palette.PrimaryBtnFg, 13), "Sync Active Claude", _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
+                    _palette, ButtonVariant.Primary, delegate { TriggerRefreshActiveTab(); });
+                buttons.Add(syncBtn);
+            }
+            buttons.Add(UiControls.MakeContentButton(
+                UiControls.MakeIconLabel(Icons.Plus(claudeFound ? _palette.TextPrimary : _palette.PrimaryBtnFg, 12), "Add Account", claudeFound ? _palette.TextPrimary : _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
+                _palette, claudeFound ? ButtonVariant.Default : ButtonVariant.Primary, delegate { OpenAddDialog(null); }));
+
+            RenderProviderEmptyState(
+                "All your Claude accounts in one glance",
+                "Sync your local Claude Code sign-in (~/.claude/.credentials.json) to monitor 5-hour and weekly quota limits, model-specific Opus/Sonnet buckets, and live reset timers.",
+                buttons,
+                layout);
+        }
+
+        private void RenderCodexTab(long nowMs, long nowSec, ResponsiveLayout layout)
+        {
+            if (_service.IsBinaryCacheWarm && (_state.codexBinary == null || !_state.codexBinary.found))
+            {
+                AddAlertBanner(
+                    _state.codexBinary != null && !string.IsNullOrEmpty(_state.codexBinary.error)
+                        ? _state.codexBinary.error
+                        : "Codex CLI was not found.",
+                    true);
             }
 
             var codexAccounts = Scoring.FilterByProvider(_state.accounts, Providers.Codex);
             if (codexAccounts.Count == 0)
             {
-                RenderCodexEmptyState();
+                RenderCodexEmptyState(layout);
                 return;
             }
 
@@ -1380,67 +1734,55 @@ namespace CodexUsage
             string activeId = _state.activeCodex != null ? _state.activeCodex.matchedAccountId : null;
             string bestId = best != null ? best.Account.id : null;
 
-            RenderBestStrip(codexAccounts, best, activeId, Providers.Codex, nowMs, nowSec);
+            RenderBestStrip(codexAccounts, best, activeId, Providers.Codex, nowMs, nowSec, layout);
 
             if (_state.settings.viewMode == "grid")
-                RenderCompactCards(sorted, activeId, bestId, nowMs);
+                RenderCompactCards(sorted, activeId, bestId, Providers.Codex, nowMs, layout);
             else
-                RenderCompactList(sorted, activeId, bestId, nowMs);
+                RenderCompactList(sorted, activeId, bestId, Providers.Codex, nowMs, layout);
 
             if (_state.settings.sortMode == "custom")
                 AddReorderHint();
         }
 
-        private void RenderCodexEmptyState()
+        private void RenderCodexEmptyState(ResponsiveLayout layout)
         {
-            var card = MakeEmptyCardShell();
-            var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
-            s.Children.Add(new Border { Margin = new Thickness(0, 0, 0, 14), Child = Icons.BrandMark(46) });
-
-            var h = UiControls.MakeText("All your Codex accounts in one glance", 17, _palette.TextPrimary, FontWeights.SemiBold);
-            h.HorizontalAlignment = HorizontalAlignment.Center;
-            s.Children.Add(h);
-
-            var p = UiControls.MakeText(
-                "Link each ChatGPT / Codex account once with OAuth Link or Device Code, or import your active ~/.codex login, to check 5-hour & weekly limits, banked resets, and switch in one click.",
-                13, _palette.TextSecondary);
-            p.TextWrapping = TextWrapping.Wrap;
-            p.TextAlignment = TextAlignment.Center;
-            p.Margin = new Thickness(0, 8, 0, 18);
-            s.Children.Add(p);
-
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            var buttons = new List<Button>();
             bool hasActive = _state.activeCodex != null && _state.activeCodex.exists;
             if (hasActive)
             {
                 string impLabel = HideEmails ? "Import ~/.codex (Active)" : ("Import ~/.codex (" + (_state.activeCodex.email ?? "Active") + ")");
-                var impBtn = UiControls.MakeContentButton(
+                buttons.Add(UiControls.MakeContentButton(
                     UiControls.MakeIconLabel(Icons.Download(_palette.PrimaryBtnFg, 13), impLabel, _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
-                    _palette, ButtonVariant.Primary, delegate { HandleImportActive(Providers.Codex); });
-                impBtn.Margin = new Thickness(0, 0, 8, 0);
-                btns.Children.Add(impBtn);
+                    _palette, ButtonVariant.Primary, delegate { HandleImportActive(Providers.Codex); }));
             }
-            btns.Children.Add(UiControls.MakeContentButton(
+            buttons.Add(UiControls.MakeContentButton(
                 UiControls.MakeIconLabel(Icons.Plus(hasActive ? _palette.TextPrimary : _palette.PrimaryBtnFg, 12), "Add Account", hasActive ? _palette.TextPrimary : _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
                 _palette, hasActive ? ButtonVariant.Default : ButtonVariant.Primary,
                 delegate { OpenAddDialog(null); }));
 
-            s.Children.Add(btns);
-            card.Child = s;
-            _mainContent.Children.Add(card);
+            RenderProviderEmptyState(
+                "All your Codex accounts in one glance",
+                "Link each ChatGPT / Codex account once with OAuth Link or Device Code, or import your active ~/.codex login, to check 5-hour & weekly limits, banked resets, and switch in one click.",
+                buttons,
+                layout);
         }
 
-        private void RenderGrokTab(long nowMs, long nowSec)
+        private void RenderGrokTab(long nowMs, long nowSec, ResponsiveLayout layout)
         {
-            if (_state.grokBinary == null || !_state.grokBinary.found)
+            if (_service.IsBinaryCacheWarm && (_state.grokBinary == null || !_state.grokBinary.found))
             {
-                AddAlertBanner(_state.grokBinary != null ? _state.grokBinary.error : "Grok CLI (grok.exe) was not found.", true);
+                AddAlertBanner(
+                    _state.grokBinary != null && !string.IsNullOrEmpty(_state.grokBinary.error)
+                        ? _state.grokBinary.error
+                        : "Grok CLI (grok.exe) was not found.",
+                    true);
             }
 
             var grokAccounts = Scoring.FilterByProvider(_state.accounts, Providers.Grok);
             if (grokAccounts.Count == 0)
             {
-                RenderGrokEmptyState();
+                RenderGrokEmptyState(layout);
                 return;
             }
 
@@ -1449,63 +1791,78 @@ namespace CodexUsage
             string activeId = _state.activeGrok != null ? _state.activeGrok.matchedAccountId : null;
             string bestId = best != null ? best.Account.id : null;
 
-            RenderBestStrip(grokAccounts, best, activeId, Providers.Grok, nowMs, nowSec);
+            RenderBestStrip(grokAccounts, best, activeId, Providers.Grok, nowMs, nowSec, layout);
 
             if (_state.settings.viewMode == "grid")
-                RenderGrokCards(sorted, activeId, bestId, nowMs);
+                RenderGrokCards(sorted, activeId, bestId, nowMs, layout);
             else
-                RenderGrokCompactList(sorted, activeId, bestId, nowMs);
+                RenderGrokCompactList(sorted, activeId, bestId, nowMs, layout);
 
             if (_state.settings.sortMode == "custom")
                 AddReorderHint();
         }
 
-        private void RenderGrokEmptyState()
+        private void RenderGrokEmptyState(ResponsiveLayout layout)
         {
-            var card = MakeEmptyCardShell();
+            var buttons = new List<Button>();
+            bool hasActive = _state.activeGrok != null && _state.activeGrok.exists;
+            if (hasActive)
+            {
+                string impLabel = HideEmails ? "Import ~/.grok (Active)" : ("Import ~/.grok (" + (_state.activeGrok.email ?? "Active") + ")");
+                buttons.Add(UiControls.MakeContentButton(
+                    UiControls.MakeIconLabel(Icons.Download(_palette.PrimaryBtnFg, 13), impLabel, _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
+                    _palette, ButtonVariant.Primary, delegate { HandleImportActive(Providers.Grok); }));
+            }
+            buttons.Add(UiControls.MakeContentButton(
+                UiControls.MakeIconLabel(Icons.Plus(hasActive ? _palette.TextPrimary : _palette.PrimaryBtnFg, 12), "Add Account", hasActive ? _palette.TextPrimary : _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
+                _palette, hasActive ? ButtonVariant.Default : ButtonVariant.Primary,
+                delegate { OpenAddDialog(null); }));
+            buttons.Add(UiControls.MakeContentButton(
+                UiControls.MakeIconLabel(Icons.ExternalLink(_palette.TextSecondary, 12), "grok.com/dashboard", _palette.TextSecondary, 12, FontWeights.Medium),
+                _palette, ButtonVariant.Ghost, delegate { DialogHelpers.OpenExternalUrl(GrokBridge.GrokDashboardUrl); }));
+
+            RenderProviderEmptyState(
+                "All your Cursor / Grok accounts in one glance",
+                "Connect each of your X Subscription accounts once via Grok CLI Device Code or OAuth Link to track your unified weekly pool, product breakdown, prepaid balance, swap ~/.grok/auth.json, and launch isolated Cursor profiles.",
+                buttons,
+                layout);
+        }
+
+        private void RenderProviderEmptyState(string title, string description, List<Button> buttons, ResponsiveLayout layout)
+        {
+            var card = MakeEmptyCardShell(layout);
             var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
             s.Children.Add(new Border { Margin = new Thickness(0, 0, 0, 14), Child = Icons.BrandMark(46) });
 
-            var h = UiControls.MakeText("Monitor all your Cursor / Grok accounts", 17, _palette.TextPrimary, FontWeights.SemiBold);
+            var h = UiControls.MakeText(title, 17, _palette.TextPrimary, FontWeights.SemiBold);
+            h.TextWrapping = TextWrapping.Wrap;
+            h.TextAlignment = TextAlignment.Center;
             h.HorizontalAlignment = HorizontalAlignment.Center;
             s.Children.Add(h);
 
-            var p = UiControls.MakeText(
-                "Connect each of your X Subscription accounts once via Grok CLI Device Code or OAuth Link to track your unified weekly pool, product breakdown, prepaid balance, swap ~/.grok/auth.json, and launch isolated Cursor profiles.",
-                13, _palette.TextSecondary);
+            var p = UiControls.MakeText(description, 13, _palette.TextSecondary);
             p.TextWrapping = TextWrapping.Wrap;
             p.TextAlignment = TextAlignment.Center;
             p.Margin = new Thickness(0, 8, 0, 18);
             s.Children.Add(p);
 
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-            bool hasActive = _state.activeGrok != null && _state.activeGrok.exists;
-            if (hasActive)
+            var btns = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            if (buttons != null)
             {
-                string impLabel = HideEmails ? "Import ~/.grok (Active)" : ("Import ~/.grok (" + (_state.activeGrok.email ?? "Active") + ")");
-                var impBtn = UiControls.MakeContentButton(
-                    UiControls.MakeIconLabel(Icons.Download(_palette.PrimaryBtnFg, 13), impLabel, _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
-                    _palette, ButtonVariant.Primary, delegate { HandleImportActive(Providers.Grok); });
-                impBtn.Margin = new Thickness(0, 0, 8, 0);
-                btns.Children.Add(impBtn);
+                foreach (var btn in buttons)
+                {
+                    if (btn == null) continue;
+                    btn.Margin = new Thickness(4);
+                    btns.Children.Add(btn);
+                }
             }
-            var addBtn = UiControls.MakeContentButton(
-                UiControls.MakeIconLabel(Icons.Plus(hasActive ? _palette.TextPrimary : _palette.PrimaryBtnFg, 12), "Add Cursor / Grok Account", hasActive ? _palette.TextPrimary : _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
-                _palette, hasActive ? ButtonVariant.Default : ButtonVariant.Primary,
-                delegate { OpenAddDialog(null); });
-            addBtn.Margin = new Thickness(0, 0, 8, 0);
-            btns.Children.Add(addBtn);
-
-            btns.Children.Add(UiControls.MakeContentButton(
-                UiControls.MakeIconLabel(Icons.ExternalLink(_palette.TextSecondary, 12), "grok.com/dashboard", _palette.TextSecondary, 12, FontWeights.Medium),
-                _palette, ButtonVariant.Ghost, delegate { DialogHelpers.OpenExternalUrl(GrokBridge.GrokDashboardUrl); }));
 
             s.Children.Add(btns);
             card.Child = s;
             _mainContent.Children.Add(card);
         }
 
-        private void RenderGrokCompactList(List<AccountRecord> accounts, string activeId, string bestId, long nowMs)
+        private void RenderGrokCompactList(List<AccountRecord> accounts, string activeId, string bestId, long nowMs, ResponsiveLayout layout)
         {
             var panel = new Border
             {
@@ -1519,25 +1876,27 @@ namespace CodexUsage
             var stack = new StackPanel();
             string pctWord = _state.settings.percentDisplay == "used" ? "used" : "left";
             bool canReorder = _state.settings.sortMode == "custom";
-            bool hasCursor = _state.cursorBinary != null && _state.cursorBinary.found;
             bool hideEmails = HideEmails;
 
-            var hdrBorder = new Border
+            if (!layout.ListStacked)
             {
-                BorderBrush = _palette.BorderSubtle,
-                BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(16, 10, 16, 10)
-            };
-            var hdrGrid = MakeGrokRowGrid(canReorder, hasCursor);
-            AddToGrid(hdrGrid, 0, UiControls.MakeText("Account", 11, _palette.TextMuted, FontWeights.SemiBold));
-            AddToGrid(hdrGrid, 1, UiControls.MakeText("Weekly Pool (" + pctWord + ")", 11, _palette.TextMuted, FontWeights.SemiBold));
-            AddToGrid(hdrGrid, 2, UiControls.MakeText("Breakdown", 11, _palette.TextMuted, FontWeights.SemiBold));
-            var stHdr = UiControls.MakeText("Status", 11, _palette.TextMuted, FontWeights.SemiBold);
-            stHdr.HorizontalAlignment = HorizontalAlignment.Right;
-            stHdr.Margin = new Thickness(0, 0, 22, 0);
-            AddToGrid(hdrGrid, 3, stHdr);
-            hdrBorder.Child = hdrGrid;
-            stack.Children.Add(hdrBorder);
+                var hdrBorder = new Border
+                {
+                    BorderBrush = _palette.BorderSubtle,
+                    BorderThickness = new Thickness(0, 0, 0, 1),
+                    Padding = new Thickness(16, 10, 16, 10)
+                };
+                var hdrGrid = MakeGrokRowGrid();
+                AddToGrid(hdrGrid, 0, UiControls.MakeText("Account", 11, _palette.TextMuted, FontWeights.SemiBold));
+                AddToGrid(hdrGrid, 1, UiControls.MakeText("Weekly Pool (" + pctWord + ")", 11, _palette.TextMuted, FontWeights.SemiBold));
+                AddToGrid(hdrGrid, 2, UiControls.MakeText("Breakdown", 11, _palette.TextMuted, FontWeights.SemiBold));
+                var stHdr = UiControls.MakeText("Status", 11, _palette.TextMuted, FontWeights.SemiBold);
+                stHdr.HorizontalAlignment = HorizontalAlignment.Right;
+                stHdr.Margin = new Thickness(0, 0, 22, 0);
+                AddToGrid(hdrGrid, 3, stHdr);
+                hdrBorder.Child = hdrGrid;
+                stack.Children.Add(hdrBorder);
+            }
 
             for (int i = 0; i < accounts.Count; i++)
             {
@@ -1573,65 +1932,65 @@ namespace CodexUsage
                     Padding = new Thickness(16, hideEmails ? 13 : 11, 14, hideEmails ? 13 : 11)
                 };
 
-                var g = MakeGrokRowGrid(canReorder, hasCursor);
-
                 var grokPills = new List<UIElement>();
                 if (isBest)
                 {
                     var bp = UiControls.MakePill("Best", _palette.BgSubtleHover, _palette.TextPrimary);
-                    bp.Margin = new Thickness(7, 0, 0, 0);
+                    bp.Margin = new Thickness(0, 2, 5, 2);
                     grokPills.Add(bp);
                 }
                 if (gu != null && gu.prepaidBalance.HasValue && gu.prepaidBalance.Value > 0)
                 {
                     var pp = UiControls.MakePill(Scoring.FormatUsdAmount(gu.prepaidBalance), _palette.InfoSoft, _palette.Info, null, 10.5);
-                    pp.Margin = new Thickness(6, 0, 0, 0);
+                    pp.Margin = new Thickness(0, 2, 5, 2);
                     pp.ToolTip = "Prepaid balance for third-party models & overages";
                     grokPills.Add(pp);
                 }
-                AddToGrid(g, 0, MakeListIdentityCell(
+                var idCell = MakeListIdentityCell(
                     acc.color,
                     acc.label,
                     Scoring.FormatPlanLabel(acc.planType, Providers.Grok),
                     grokPills,
-                    !hideEmails ? (acc.email ?? "Signed-in X Subscription") : null));
+                    !hideEmails ? (acc.email ?? "Signed-in X Subscription") : null);
 
+                UIElement col1El, col2El;
                 if (acc.status == "auth_expired")
                 {
                     var exPill = UiControls.MakePill("Expired", _palette.DangerSoft, _palette.Danger);
                     exPill.HorizontalAlignment = HorizontalAlignment.Left;
-                    AddToGrid(g, 1, exPill);
-                    AddToGrid(g, 2, UiControls.MakeText("-", 12, _palette.TextMuted));
+                    col1El = exPill;
+                    col2El = UiControls.MakeText("-", 12, _palette.TextMuted);
                 }
                 else if (acc.status == "error")
                 {
                     var ep = UiControls.MakePill("Refresh error", _palette.DangerSoft, _palette.Danger);
                     ep.HorizontalAlignment = HorizontalAlignment.Left;
                     ep.ToolTip = acc.errorMessage;
-                    AddToGrid(g, 1, ep);
-                    AddToGrid(g, 2, UiControls.MakeText("-", 12, _palette.TextMuted));
+                    col1El = ep;
+                    col2El = UiControls.MakeText("-", 12, _palette.TextMuted);
                 }
                 else
                 {
-                    AddToGrid(g, 1, MakeInlineMeter(norm.WeeklyWindow, nowMs));
-                    AddToGrid(g, 2, MakeGrokBreakdownElement(gu));
+                    col1El = MakeInlineMeter(norm.WeeklyWindow, nowMs, layout.ListStacked ? 0 : 22);
+                    col2El = MakeGrokBreakdownElement(gu);
                 }
 
-                var acts = new StackPanel
+                var acts = new WrapPanel
                 {
                     Orientation = Orientation.Horizontal,
-                    HorizontalAlignment = HorizontalAlignment.Right,
+                    HorizontalAlignment = layout.ListStacked ? HorizontalAlignment.Left : HorizontalAlignment.Right,
                     VerticalAlignment = VerticalAlignment.Center
                 };
                 if (canReorder)
                 {
                     var upBtn = UiControls.MakeContentButton(Icons.ArrowUp(_palette.TextSecondary, 12), _palette, ButtonVariant.Ghost, delegate { HandleMoveAccount(acc.id, -1); }, true, "Move up", 26);
                     upBtn.IsEnabled = idx > 0;
+                    upBtn.Margin = new Thickness(0, 2, 2, 2);
                     acts.Children.Add(upBtn);
 
                     var dnBtn = UiControls.MakeContentButton(Icons.ArrowDown(_palette.TextSecondary, 12), _palette, ButtonVariant.Ghost, delegate { HandleMoveAccount(acc.id, 1); }, true, "Move down", 26);
                     dnBtn.IsEnabled = idx < accounts.Count - 1;
-                    dnBtn.Margin = new Thickness(0, 0, 2, 0);
+                    dnBtn.Margin = new Thickness(0, 2, 4, 2);
                     acts.Children.Add(dnBtn);
                 }
 
@@ -1640,7 +1999,7 @@ namespace CodexUsage
                     _palette, ButtonVariant.Ghost, delegate { TriggerRefreshOne(acc.id); }, true, "Refresh account", 28);
                 refOne.IsEnabled = !isRefreshing;
                 refOne.Opacity = isRefreshing ? 1.0 : 0.45;
-                refOne.Margin = new Thickness(0, 0, 6, 0);
+                refOne.Margin = new Thickness(0, 2, 6, 2);
                 acts.Children.Add(refOne);
 
                 if (_state.cursorBinary != null && _state.cursorBinary.found)
@@ -1649,7 +2008,7 @@ namespace CodexUsage
                         UiControls.MakeIconLabel(Icons.ExternalLink(_palette.TextSecondary, 11), "Cursor", _palette.TextSecondary, 11.5, FontWeights.Medium),
                         _palette, ButtonVariant.Ghost, delegate { HandleLaunchCursorProfile(acc.id, acc.label); },
                         true, "Open Cursor for " + acc.label);
-                    curBtn.Margin = new Thickness(0, 0, 6, 0);
+                    curBtn.Margin = new Thickness(0, 2, 6, 2);
                     acts.Children.Add(curBtn);
                 }
 
@@ -1657,12 +2016,14 @@ namespace CodexUsage
                 {
                     var reBtn = UiControls.MakeButton("Re-auth", _palette, ButtonVariant.Danger, delegate { OpenAddDialog(acc); }, true);
                     reBtn.MinWidth = 74;
+                    reBtn.Margin = new Thickness(0, 2, 0, 2);
                     acts.Children.Add(reBtn);
                 }
                 else if (isActive)
                 {
                     var actPill = UiControls.MakeActiveBadge(_palette, 74);
                     actPill.ToolTip = "Currently active in ~/.grok/auth.json";
+                    actPill.Margin = new Thickness(0, 2, 0, 2);
                     acts.Children.Add(actPill);
                 }
                 else
@@ -1673,20 +2034,32 @@ namespace CodexUsage
                         "Set active in ~/.grok/auth.json");
                     swBtn.MinWidth = 74;
                     swBtn.IsEnabled = _switchingId == null;
+                    swBtn.Margin = new Thickness(0, 2, 0, 2);
                     acts.Children.Add(swBtn);
                 }
 
                 var chevron = new Border
                 {
-                    Margin = new Thickness(8, 0, 0, 0),
+                    Margin = new Thickness(8, 2, 0, 2),
                     Opacity = 0.28,
                     VerticalAlignment = VerticalAlignment.Center,
                     Child = Icons.ChevronRight(_palette.TextSecondary, 13)
                 };
                 acts.Children.Add(chevron);
 
-                AddToGrid(g, 3, acts);
-                rowBorder.Child = g;
+                if (layout.ListStacked)
+                {
+                    rowBorder.Child = BuildStackedListRow(idCell, acts, "Weekly Pool (" + pctWord + ")", col1El, "Breakdown", col2El, layout.CompactTabs);
+                }
+                else
+                {
+                    var g = MakeGrokRowGrid();
+                    AddToGrid(g, 0, idCell);
+                    AddToGrid(g, 1, col1El);
+                    AddToGrid(g, 2, col2El);
+                    AddToGrid(g, 3, acts);
+                    rowBorder.Child = g;
+                }
                 rowOuter.Children.Add(rowBorder);
 
                 rowOuter.MouseEnter += delegate
@@ -1728,7 +2101,7 @@ namespace CodexUsage
                 return UiControls.MakeText(lbl, 12, _palette.TextMuted);
             }
 
-            var wrap = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var wrap = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             int shown = Math.Min(2, gu.productUsage.Count);
             for (int i = 0; i < shown; i++)
             {
@@ -1736,34 +2109,33 @@ namespace CodexUsage
                 var pill = UiControls.MakePill(
                     string.Format("{0} {1}%", Scoring.FormatGrokProductName(p.product), p.usagePercent),
                     _palette.BgSubtle, _palette.TextSecondary, null, 10.5);
-                if (i > 0) pill.Margin = new Thickness(5, 0, 0, 0);
+                pill.Margin = new Thickness(0, 2, 5, 2);
                 wrap.Children.Add(pill);
             }
             if (gu.productUsage.Count > 2)
             {
                 var more = UiControls.MakeText("+" + (gu.productUsage.Count - 2), 11, _palette.TextMuted);
-                more.Margin = new Thickness(5, 0, 0, 0);
+                more.Margin = new Thickness(2, 2, 0, 2);
                 wrap.Children.Add(more);
             }
             return wrap;
         }
 
-        private Grid MakeGrokRowGrid(bool canReorder, bool hasCursor)
+        private Grid MakeGrokRowGrid()
         {
             var g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.90, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.85, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.20, GridUnitType.Star) });
-            double actionsMin = (canReorder ? 56 : 0) + (hasCursor ? 76 : 0) + 144;
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.55, GridUnitType.Star), MinWidth = actionsMin });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             return g;
         }
 
-        private void RenderGrokCards(List<AccountRecord> accounts, string activeId, string bestId, long nowMs)
+        private void RenderGrokCards(List<AccountRecord> accounts, string activeId, string bestId, long nowMs, ResponsiveLayout layout)
         {
             bool canReorder = _state.settings.sortMode == "custom";
             bool hideEmails = HideEmails;
-            int cols = 3;
+            int cols = layout.CardCols;
             int rows = (int)Math.Ceiling(accounts.Count / (double)cols);
 
             var grid = new Grid();
@@ -1809,16 +2181,18 @@ namespace CodexUsage
 
                 var hdrStack = new StackPanel();
                 var topRow = new DockPanel();
-                var rightBadges = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
+                var rightBadges = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
                 if (gu != null && gu.prepaidBalance.HasValue && gu.prepaidBalance.Value > 0)
                 {
                     var pp = UiControls.MakePill(Scoring.FormatUsdAmount(gu.prepaidBalance), _palette.InfoSoft, _palette.Info, null, 10.5);
-                    pp.Margin = new Thickness(0, 0, isBest ? 5 : 0, 0);
+                    pp.Margin = new Thickness(0, 1, isBest ? 5 : 0, 1);
                     rightBadges.Children.Add(pp);
                 }
                 if (isBest)
                 {
-                    rightBadges.Children.Add(UiControls.MakePill("Best", _palette.BgSubtleHover, _palette.TextPrimary));
+                    var bp = UiControls.MakePill("Best", _palette.BgSubtleHover, _palette.TextPrimary);
+                    bp.Margin = new Thickness(0, 1, 0, 1);
+                    rightBadges.Children.Add(bp);
                 }
                 if (rightBadges.Children.Count > 0)
                 {
@@ -1863,21 +2237,22 @@ namespace CodexUsage
                 Grid.SetRow(midStack, 1);
                 body.Children.Add(midStack);
 
-                var foot = new DockPanel();
-                var rightFoot = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var foot = new DockPanel { LastChildFill = true };
+                var rightFoot = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
                 if (_state.cursorBinary != null && _state.cursorBinary.found)
                 {
                     var curBtn = UiControls.MakeContentButton(
                         UiControls.MakeIconLabel(Icons.ExternalLink(_palette.TextSecondary, 11), "Cursor", _palette.TextSecondary, 11.5, FontWeights.Medium),
                         _palette, ButtonVariant.Ghost, delegate { HandleLaunchCursorProfile(acc.id, acc.label); },
                         true, "Open Cursor for " + acc.label);
-                    curBtn.Margin = new Thickness(0, 0, 6, 0);
+                    curBtn.Margin = new Thickness(0, 2, 6, 2);
                     rightFoot.Children.Add(curBtn);
                 }
                 if (isActive)
                 {
                     var pill = UiControls.MakeActiveBadge(_palette, 74);
                     pill.ToolTip = "Currently active in ~/.grok/auth.json";
+                    pill.Margin = new Thickness(0, 2, 0, 2);
                     rightFoot.Children.Add(pill);
                 }
                 else
@@ -1887,31 +2262,35 @@ namespace CodexUsage
                         _palette, ButtonVariant.Default, delegate { HandleSetActive(acc.id); }, true);
                     sw.MinWidth = 74;
                     sw.IsEnabled = _switchingId == null && acc.status != "auth_expired";
+                    sw.Margin = new Thickness(0, 2, 0, 2);
                     rightFoot.Children.Add(sw);
                 }
                 DockPanel.SetDock(rightFoot, Dock.Right);
                 foot.Children.Add(rightFoot);
 
-                var leftFoot = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var leftFoot = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                 var rf = UiControls.MakeContentButton(
                     isRefreshing ? (object)UiControls.MakeText("…", 12, _palette.TextSecondary) : Icons.Refresh(_palette.TextSecondary, 13),
                     _palette, ButtonVariant.Ghost, delegate { TriggerRefreshOne(acc.id); }, true, "Refresh", 28);
                 rf.IsEnabled = !isRefreshing;
                 rf.Opacity = isRefreshing ? 1.0 : 0.55;
+                rf.Margin = new Thickness(0, 2, 0, 2);
                 leftFoot.Children.Add(rf);
 
                 if (canReorder)
                 {
                     var up = UiControls.MakeContentButton(Icons.ArrowUp(_palette.TextSecondary, 12), _palette, ButtonVariant.Ghost, delegate { HandleMoveAccount(acc.id, -1); }, true, "Move up", 26);
                     up.IsEnabled = idx > 0;
+                    up.Margin = new Thickness(0, 2, 0, 2);
                     leftFoot.Children.Add(up);
                     var dn = UiControls.MakeContentButton(Icons.ArrowDown(_palette.TextSecondary, 12), _palette, ButtonVariant.Ghost, delegate { HandleMoveAccount(acc.id, 1); }, true, "Move down", 26);
                     dn.IsEnabled = idx < accounts.Count - 1;
+                    dn.Margin = new Thickness(0, 2, 0, 2);
                     leftFoot.Children.Add(dn);
                 }
 
                 var detailsHint = UiControls.MakeText("Details", 11.5, _palette.TextMuted);
-                detailsHint.Margin = new Thickness(4, 0, 0, 0);
+                detailsHint.Margin = new Thickness(4, 2, 0, 2);
                 detailsHint.Opacity = 0.0;
                 leftFoot.Children.Add(detailsHint);
 
@@ -1953,26 +2332,29 @@ namespace CodexUsage
             _mainContent.Children.Add(grid);
         }
 
-        private void RenderAntigravityTab(long nowMs, long nowSec)
+        private void RenderAntigravityTab(long nowMs, long nowSec, ResponsiveLayout layout)
         {
-            var agAccounts = Scoring.FilterByProvider(_state.accounts, Providers.Antigravity);
+            var agAccountsRaw = Scoring.FilterByProvider(_state.accounts, Providers.Antigravity);
             bool agCliFound = _state.antigravityBinary != null && _state.antigravityBinary.found;
             bool agDesktopFound = AntigravityBridge.FindAntigravityDesktopExecutable(_state.settings.customAntigravityPath) != null;
 
-            if (!agCliFound)
+            if (_service.IsBinaryCacheWarm && !agCliFound)
             {
                 AddAlertBanner(
-                    _state.antigravityBinary != null ? _state.antigravityBinary.error : "Antigravity CLI (agy.exe) not found. Install it for automatic live quota sync.",
+                    _state.antigravityBinary != null && !string.IsNullOrEmpty(_state.antigravityBinary.error)
+                        ? _state.antigravityBinary.error
+                        : "Antigravity CLI (agy.exe) not found. Install it for automatic live quota sync.",
                     true);
             }
 
-            if (agAccounts.Count == 0)
+            if (agAccountsRaw.Count == 0)
             {
-                RenderAntigravityEmptyState(agCliFound);
+                RenderAntigravityEmptyState(agCliFound, layout);
                 return;
             }
 
-            RenderAntigravitySummaryStrip(agAccounts, agCliFound, agDesktopFound, nowMs, nowSec);
+            var agAccounts = Scoring.SortAccounts(agAccountsRaw, _state.settings.sortMode, nowSec);
+            RenderAntigravitySummaryStrip(agAccounts, agCliFound, agDesktopFound, nowMs, nowSec, layout);
 
             foreach (var errAcc in agAccounts)
             {
@@ -1983,9 +2365,12 @@ namespace CodexUsage
             }
 
             if (_state.settings.viewMode == "grid")
-                RenderAntigravityCards(agAccounts, agCliFound, agDesktopFound, nowMs);
+                RenderAntigravityCards(agAccounts, agCliFound, agDesktopFound, nowMs, layout);
             else
-                RenderAntigravityCompactList(agAccounts, agCliFound, agDesktopFound, nowMs);
+                RenderAntigravityCompactList(agAccounts, agCliFound, agDesktopFound, nowMs, layout);
+
+            if (_state.settings.sortMode == "custom" && agAccounts.Count > 1)
+                AddReorderHint();
         }
 
         private void RenderAntigravitySummaryStrip(
@@ -1993,21 +2378,10 @@ namespace CodexUsage
             bool agCliFound,
             bool agDesktopFound,
             long nowMs,
-            long nowSec)
+            long nowSec,
+            ResponsiveLayout layout)
         {
-            var strip = new Border
-            {
-                Background = _palette.BgSurface,
-                BorderBrush = _palette.BorderSubtle,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(12),
-                Padding = new Thickness(14, 8, 12, 8),
-                MinHeight = 44,
-                Margin = new Thickness(0, 0, 0, 12)
-            };
-
-            var dp = new DockPanel();
-            var rightGroup = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var rightGroup = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
             int readyCount = Scoring.CountReadyAccounts(agAccounts, nowSec);
             if (agAccounts.Count > 0)
@@ -2016,6 +2390,7 @@ namespace CodexUsage
                     string.Format("{0}/{1} ready", readyCount, agAccounts.Count),
                     _palette.BgSubtle,
                     readyCount > 0 ? _palette.TextSecondary : _palette.Warn);
+                readyPill.Margin = new Thickness(0, 2, 0, 2);
                 rightGroup.Children.Add(readyPill);
 
                 double totalCredits = 0;
@@ -2035,7 +2410,7 @@ namespace CodexUsage
                         Icons.Zap(_palette.Info, 10.5),
                         "AI Credits: " + totalCredits.ToString("0.##", CultureInfo.InvariantCulture),
                         _palette.InfoSoft, _palette.Info, null, 11);
-                    credPill.Margin = new Thickness(6, 0, 0, 0);
+                    credPill.Margin = new Thickness(6, 2, 0, 2);
                     rightGroup.Children.Add(credPill);
                 }
 
@@ -2044,7 +2419,7 @@ namespace CodexUsage
                     Width = 1,
                     Height = 16,
                     Background = _palette.BorderSubtle,
-                    Margin = new Thickness(10, 0, 10, 0),
+                    Margin = new Thickness(10, 2, 10, 2),
                     VerticalAlignment = VerticalAlignment.Center
                 });
 
@@ -2055,6 +2430,7 @@ namespace CodexUsage
                         _palette, ButtonVariant.SoftAccent, delegate { TriggerSyncAntigravityLive(); }, true, "Sync live Antigravity quota");
                     syncBtn.MinWidth = 84;
                     syncBtn.IsEnabled = !_syncingAntigravity;
+                    syncBtn.Margin = new Thickness(0, 2, 0, 2);
                     rightGroup.Children.Add(syncBtn);
                 }
                 else if (agDesktopFound || agCliFound)
@@ -2067,6 +2443,7 @@ namespace CodexUsage
                             catch (Exception ex) { ShowToast(ex.Message, true); }
                         }, true, "Open Google Antigravity");
                     openBtn.MinWidth = 84;
+                    openBtn.Margin = new Thickness(0, 2, 0, 2);
                     rightGroup.Children.Add(openBtn);
                 }
                 else
@@ -2075,113 +2452,84 @@ namespace CodexUsage
                         UiControls.MakeIconLabel(Icons.Edit(_palette.Accent, 11), "Update", _palette.Accent, 12, FontWeights.SemiBold),
                         _palette, ButtonVariant.SoftAccent, delegate { OpenAntigravityEditor(agAccounts[0]); }, true, "Update quota snapshot");
                     editBtn.MinWidth = 84;
+                    editBtn.Margin = new Thickness(0, 2, 0, 2);
                     rightGroup.Children.Add(editBtn);
                 }
             }
-            else if (agDesktopFound || agCliFound)
+
+            var left = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var best = Scoring.PickBestAccount(agAccounts, nowSec);
+            var primary = best != null ? best.Account : agAccounts[0];
+            var rl = primary.snapshot != null ? primary.snapshot.rateLimits : null;
+            var norm = Scoring.NormalizeWindows(rl);
+            RateLimitSnapshot partnerRl = null;
+            if (primary.snapshot != null && primary.snapshot.rateLimitsByLimitId != null)
+                primary.snapshot.rateLimitsByLimitId.TryGetValue("partner", out partnerRl);
+            var pNorm = Scoring.NormalizeWindows(partnerRl);
+
+            if (readyCount == 0)
             {
-                var openBtn = UiControls.MakeContentButton(
-                    UiControls.MakeIconLabel(Icons.ExternalLink(_palette.Accent, 11), "Open", _palette.Accent, 12, FontWeights.SemiBold),
-                    _palette, ButtonVariant.SoftAccent, delegate
+                long? soonestTs = Scoring.GetNextResetTimestamp(primary, nowSec);
+                var cd = Scoring.FormatResetCountdown(soonestTs, nowMs);
+                bool isDue = cd != null && cd.IsPast;
+                left.Children.Add(new Border { Margin = new Thickness(0, 2, 6, 2), VerticalAlignment = VerticalAlignment.Center, Child = Icons.Clock(isDue ? _palette.Info : _palette.Warn, 13) });
+
+                var eye = UiControls.MakeText(cd != null ? (isDue ? "Reset due" : "Next reset") : "Status", 12, _palette.TextMuted, FontWeights.Medium);
+                eye.Margin = new Thickness(0, 2, 10, 2);
+                left.Children.Add(eye);
+
+                var dot = UiControls.MakeDot(_palette.SwatchBrush(primary.color), 8);
+                dot.Margin = new Thickness(0, 2, 7, 2);
+                left.Children.Add(dot);
+
+                var name = UiControls.MakeText(primary.label, 13, _palette.TextPrimary, FontWeights.SemiBold);
+                name.Margin = new Thickness(0, 2, 10, 2);
+                left.Children.Add(name);
+
+                var cdTb = UiControls.MakeText(
+                    cd != null
+                        ? (isDue ? ("passed " + cd.ExactLocal + " · click Refresh") : ("in " + cd.Label + " · " + cd.ExactLocal))
+                        : "Sync to refresh live quota",
+                    12.5, isDue ? _palette.Info : _palette.TextSecondary);
+                cdTb.Margin = new Thickness(0, 2, 0, 2);
+                if (soonestTs.HasValue && cd != null)
+                {
+                    long capturedTs = soonestTs.Value;
+                    _countdownUpdaters.Add(delegate (long tickMs)
                     {
-                        try { AntigravityBridge.LaunchAntigravity(_state.settings.customAntigravityPath); }
-                        catch (Exception ex) { ShowToast(ex.Message, true); }
-                    }, true, "Open Google Antigravity");
-                openBtn.MinWidth = 84;
-                rightGroup.Children.Add(openBtn);
-            }
-
-            DockPanel.SetDock(rightGroup, Dock.Right);
-            dp.Children.Add(rightGroup);
-
-            var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            if (agAccounts.Count == 0)
-            {
-                left.Children.Add(new Border { Margin = new Thickness(0, 0, 6, 0), Child = Icons.Sparkles(agCliFound ? _palette.Accent : _palette.Info, 13) });
-                var ttl = UiControls.MakeText(agCliFound ? "Antigravity Live Sync" : "Antigravity Companion", 13, _palette.TextPrimary, FontWeights.SemiBold);
-                ttl.Margin = new Thickness(0, 0, 8, 0);
-                left.Children.Add(ttl);
-
-                string statusTxt = agCliFound ? (_state.antigravityBinary.version ?? "agy CLI") : "Manual mode";
-                left.Children.Add(UiControls.MakePill(
-                    statusTxt,
-                    agCliFound ? _palette.AccentBg : _palette.BgSubtle,
-                    agCliFound ? _palette.Accent : _palette.TextSecondary));
+                        var nextCd = Scoring.FormatResetCountdown(capturedTs, tickMs);
+                        if (nextCd != null)
+                        {
+                            eye.Text = nextCd.IsPast ? "Reset due" : "Next reset";
+                            cdTb.Text = nextCd.IsPast ? ("passed " + nextCd.ExactLocal + " · click Refresh") : ("in " + nextCd.Label + " · " + nextCd.ExactLocal);
+                            cdTb.Foreground = nextCd.IsPast ? _palette.Info : _palette.TextSecondary;
+                        }
+                    });
+                }
+                left.Children.Add(cdTb);
             }
             else
             {
-                var best = Scoring.PickBestAccount(agAccounts, nowSec);
-                var primary = best != null ? best.Account : agAccounts[0];
-                var rl = primary.snapshot != null ? primary.snapshot.rateLimits : null;
-                var norm = Scoring.NormalizeWindows(rl);
-                RateLimitSnapshot partnerRl = null;
-                if (primary.snapshot != null && primary.snapshot.rateLimitsByLimitId != null)
-                    primary.snapshot.rateLimitsByLimitId.TryGetValue("partner", out partnerRl);
-                var pNorm = Scoring.NormalizeWindows(partnerRl);
+                left.Children.Add(new Border { Margin = new Thickness(0, 2, 6, 2), VerticalAlignment = VerticalAlignment.Center, Child = Icons.Sparkles(_palette.Accent, 13) });
 
-                if (readyCount == 0)
-                {
-                    long? soonestTs = Scoring.GetNextResetTimestamp(primary, nowSec);
-                    var cd = Scoring.FormatResetCountdown(soonestTs, nowMs);
-                    bool isDue = cd != null && cd.IsPast;
-                    left.Children.Add(new Border { Margin = new Thickness(0, 0, 6, 0), Child = Icons.Clock(isDue ? _palette.Info : _palette.Warn, 13) });
+                var eye = UiControls.MakeText("Best right now", 12, _palette.TextMuted, FontWeights.Medium);
+                eye.Margin = new Thickness(0, 2, 10, 2);
+                left.Children.Add(eye);
 
-                    var eye = UiControls.MakeText(cd != null ? (isDue ? "Reset due" : "Next reset") : "Status", 12, _palette.TextMuted, FontWeights.Medium);
-                    eye.Margin = new Thickness(0, 0, 10, 0);
-                    left.Children.Add(eye);
+                var dot = UiControls.MakeDot(_palette.SwatchBrush(primary.color), 8);
+                dot.Margin = new Thickness(0, 2, 7, 2);
+                left.Children.Add(dot);
 
-                    var dot = UiControls.MakeDot(_palette.SwatchBrush(primary.color), 8);
-                    dot.Margin = new Thickness(0, 0, 7, 0);
-                    left.Children.Add(dot);
+                var name = UiControls.MakeText(primary.label, 13, _palette.TextPrimary, FontWeights.SemiBold);
+                name.Margin = new Thickness(0, 2, 10, 2);
+                left.Children.Add(name);
 
-                    var name = UiControls.MakeText(primary.label, 13, _palette.TextPrimary, FontWeights.SemiBold);
-                    name.Margin = new Thickness(0, 0, 10, 0);
-                    left.Children.Add(name);
-
-                    var cdTb = UiControls.MakeText(
-                        cd != null
-                            ? (isDue ? ("passed " + cd.ExactLocal + " · click Refresh") : ("in " + cd.Label + " · " + cd.ExactLocal))
-                            : "Sync to refresh live quota",
-                        12.5, isDue ? _palette.Info : _palette.TextSecondary);
-                    if (soonestTs.HasValue && cd != null)
-                    {
-                        long capturedTs = soonestTs.Value;
-                        _countdownUpdaters.Add(delegate (long tickMs)
-                        {
-                            var nextCd = Scoring.FormatResetCountdown(capturedTs, tickMs);
-                            if (nextCd != null)
-                            {
-                                eye.Text = nextCd.IsPast ? "Reset due" : "Next reset";
-                                cdTb.Text = nextCd.IsPast ? ("passed " + nextCd.ExactLocal + " · click Refresh") : ("in " + nextCd.Label + " · " + nextCd.ExactLocal);
-                                cdTb.Foreground = nextCd.IsPast ? _palette.Info : _palette.TextSecondary;
-                            }
-                        });
-                    }
-                    left.Children.Add(cdTb);
-                }
-                else
-                {
-                    left.Children.Add(new Border { Margin = new Thickness(0, 0, 6, 0), Child = Icons.Sparkles(_palette.Accent, 13) });
-
-                    var eye = UiControls.MakeText("Best right now", 12, _palette.TextMuted, FontWeights.Medium);
-                    eye.Margin = new Thickness(0, 0, 10, 0);
-                    left.Children.Add(eye);
-
-                    var dot = UiControls.MakeDot(_palette.SwatchBrush(primary.color), 8);
-                    dot.Margin = new Thickness(0, 0, 7, 0);
-                    left.Children.Add(dot);
-
-                    var name = UiControls.MakeText(primary.label, 13, _palette.TextPrimary, FontWeights.SemiBold);
-                    name.Margin = new Thickness(0, 0, 10, 0);
-                    left.Children.Add(name);
-
-                    left.Children.Add(UiControls.MakeText(BuildAntigravitySummaryReason(norm, pNorm), 12.5, _palette.TextSecondary));
-                }
+                var reasonTb = UiControls.MakeText(BuildAntigravitySummaryReason(norm, pNorm), 12.5, _palette.TextSecondary);
+                reasonTb.Margin = new Thickness(0, 2, 0, 2);
+                left.Children.Add(reasonTb);
             }
 
-            dp.Children.Add(left);
-            strip.Child = dp;
-            _mainContent.Children.Add(strip);
+            _mainContent.Children.Add(BuildSummaryStripShell(left, rightGroup, layout.StripStacked));
         }
 
         private string BuildAntigravitySummaryReason(NormalizedRateWindows gNorm, NormalizedRateWindows pNorm)
@@ -2206,51 +2554,36 @@ namespace CodexUsage
             return string.Join(" · ", parts) + (showUsed ? " used" : "");
         }
 
-        private void RenderAntigravityEmptyState(bool agCliFound)
+        private void RenderAntigravityEmptyState(bool agCliFound, ResponsiveLayout layout)
         {
-            var card = MakeEmptyCardShell();
-            var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
-            s.Children.Add(new Border { Margin = new Thickness(0, 0, 0, 14), Child = Icons.BrandMark(46) });
-
-            var h = UiControls.MakeText("Sync your Google Antigravity quota", 17, _palette.TextPrimary, FontWeights.SemiBold);
-            h.HorizontalAlignment = HorizontalAlignment.Center;
-            s.Children.Add(h);
-
-            var p = UiControls.MakeText(
-                agCliFound
-                    ? "Pulls your live Gemini & Partner (Claude / GPT) 5-hour and weekly quotas directly via Antigravity CLI's official statusLine feed, automatically sharing your existing Antigravity Desktop sign-in with zero manual entry."
-                    : "Install Google Antigravity CLI (agy) for automatic live syncing, or log/paste your quota snapshot manually.",
-                13, _palette.TextSecondary);
-            p.TextWrapping = TextWrapping.Wrap;
-            p.TextAlignment = TextAlignment.Center;
-            p.Margin = new Thickness(0, 8, 0, 18);
-            s.Children.Add(p);
-
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            var buttons = new List<Button>();
             if (agCliFound)
             {
                 var syncBtn = UiControls.MakeContentButton(
                     UiControls.MakeIconLabel(Icons.Refresh(_palette.PrimaryBtnFg, 13), _syncingAntigravity ? "Syncing Live…" : "Sync Live Antigravity", _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
                     _palette, ButtonVariant.Primary, delegate { TriggerSyncAntigravityLive(); });
                 syncBtn.IsEnabled = !_syncingAntigravity;
-                syncBtn.Margin = new Thickness(0, 0, 8, 0);
-                btns.Children.Add(syncBtn);
+                buttons.Add(syncBtn);
             }
-
-            btns.Children.Add(UiControls.MakeContentButton(
+            buttons.Add(UiControls.MakeContentButton(
                 UiControls.MakeIconLabel(Icons.Plus(agCliFound ? _palette.TextPrimary : _palette.PrimaryBtnFg, 12), "Add Account", agCliFound ? _palette.TextPrimary : _palette.PrimaryBtnFg, 12.5, FontWeights.SemiBold),
                 _palette, agCliFound ? ButtonVariant.Default : ButtonVariant.Primary, delegate { OpenAddDialog(null); }));
 
-            s.Children.Add(btns);
-            card.Child = s;
-            _mainContent.Children.Add(card);
+            RenderProviderEmptyState(
+                "All your Antigravity accounts in one glance",
+                agCliFound
+                    ? "Pulls your live Gemini & Partner (Claude / GPT) 5-hour and weekly quotas directly via Antigravity CLI, automatically sharing your existing Antigravity Desktop sign-in with zero manual entry."
+                    : "Install Google Antigravity CLI (agy) for automatic live syncing, or log/paste your quota snapshot manually.",
+                buttons,
+                layout);
         }
 
         private void RenderAntigravityCompactList(
             List<AccountRecord> agAccounts,
             bool agCliFound,
             bool agDesktopFound,
-            long nowMs)
+            long nowMs,
+            ResponsiveLayout layout)
         {
             var panel = new Border
             {
@@ -2263,25 +2596,29 @@ namespace CodexUsage
 
             var stack = new StackPanel();
             string pctWord = _state.settings.percentDisplay == "used" ? "used" : "left";
+            bool canReorder = _state.settings.sortMode == "custom" && agAccounts.Count > 1;
             bool hideEmails = HideEmails;
             bool multiAccounts = agAccounts.Count > 1;
 
-            var hdrBorder = new Border
+            if (!layout.ListStacked)
             {
-                BorderBrush = _palette.BorderSubtle,
-                BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(16, 10, 16, 10)
-            };
-            var hdrGrid = MakeListRowGrid();
-            AddToGrid(hdrGrid, 0, UiControls.MakeText(multiAccounts ? "Account / Model Group" : "Model Group", 11, _palette.TextMuted, FontWeights.SemiBold));
-            AddToGrid(hdrGrid, 1, UiControls.MakeText("5-Hour (" + pctWord + ")", 11, _palette.TextMuted, FontWeights.SemiBold));
-            AddToGrid(hdrGrid, 2, UiControls.MakeText("Weekly (" + pctWord + ")", 11, _palette.TextMuted, FontWeights.SemiBold));
-            var stHdr = UiControls.MakeText("Status", 11, _palette.TextMuted, FontWeights.SemiBold);
-            stHdr.HorizontalAlignment = HorizontalAlignment.Right;
-            stHdr.Margin = new Thickness(0, 0, 22, 0);
-            AddToGrid(hdrGrid, 3, stHdr);
-            hdrBorder.Child = hdrGrid;
-            stack.Children.Add(hdrBorder);
+                var hdrBorder = new Border
+                {
+                    BorderBrush = _palette.BorderSubtle,
+                    BorderThickness = new Thickness(0, 0, 0, 1),
+                    Padding = new Thickness(16, 10, 16, 10)
+                };
+                var hdrGrid = MakeListRowGrid();
+                AddToGrid(hdrGrid, 0, UiControls.MakeText(multiAccounts ? "Account / Model Group" : "Model Group", 11, _palette.TextMuted, FontWeights.SemiBold));
+                AddToGrid(hdrGrid, 1, UiControls.MakeText("5-Hour (" + pctWord + ")", 11, _palette.TextMuted, FontWeights.SemiBold));
+                AddToGrid(hdrGrid, 2, UiControls.MakeText("Weekly (" + pctWord + ")", 11, _palette.TextMuted, FontWeights.SemiBold));
+                var stHdr = UiControls.MakeText("Status", 11, _palette.TextMuted, FontWeights.SemiBold);
+                stHdr.HorizontalAlignment = HorizontalAlignment.Right;
+                stHdr.Margin = new Thickness(0, 0, 22, 0);
+                AddToGrid(hdrGrid, 3, stHdr);
+                hdrBorder.Child = hdrGrid;
+                stack.Children.Add(hdrBorder);
+            }
 
             for (int i = 0; i < agAccounts.Count; i++)
             {
@@ -2294,7 +2631,7 @@ namespace CodexUsage
                     acc.snapshot.rateLimitsByLimitId.TryGetValue("partner", out partnerRl);
                 var pNorm = Scoring.NormalizeWindows(partnerRl);
                 var agInfo = acc.snapshot != null ? acc.snapshot.antigravityUsage : null;
-                bool isLiveSource = agInfo != null && string.Equals(agInfo.updateSource, "agy_statusline_live", StringComparison.OrdinalIgnoreCase);
+                bool isLiveSource = agInfo != null && AntigravityBridge.IsLiveUpdateSource(agInfo.updateSource);
 
                 bool customName = !string.IsNullOrWhiteSpace(acc.label) &&
                     !string.Equals(acc.label, "Antigravity", StringComparison.OrdinalIgnoreCase);
@@ -2304,6 +2641,9 @@ namespace CodexUsage
 
                 stack.Children.Add(MakeAntigravityListRow(
                     acc,
+                    i,
+                    agAccounts.Count,
+                    canReorder,
                     geminiTitle,
                     Scoring.FormatPlanLabel(acc.planType, Providers.Antigravity),
                     acc.color,
@@ -2315,11 +2655,15 @@ namespace CodexUsage
                     isRefreshing,
                     agCliFound,
                     agDesktopFound,
-                    nowMs));
+                    nowMs,
+                    layout));
 
                 bool hasNextRow = i < agAccounts.Count - 1;
                 stack.Children.Add(MakeAntigravityListRow(
                     acc,
+                    i,
+                    agAccounts.Count,
+                    false,
                     partnerTitle,
                     "Claude / GPT",
                     partnerDotColor,
@@ -2331,7 +2675,8 @@ namespace CodexUsage
                     isRefreshing,
                     agCliFound,
                     agDesktopFound,
-                    nowMs));
+                    nowMs,
+                    layout));
             }
 
             panel.Child = stack;
@@ -2340,6 +2685,9 @@ namespace CodexUsage
 
         private Grid MakeAntigravityListRow(
             AccountRecord acc,
+            int idx,
+            int totalAccounts,
+            bool canReorder,
             string title,
             string subTag,
             string dotColor,
@@ -2351,9 +2699,11 @@ namespace CodexUsage
             bool isRefreshing,
             bool agCliFound,
             bool agDesktopFound,
-            long nowMs)
+            long nowMs,
+            ResponsiveLayout layout)
         {
             bool hideEmails = HideEmails;
+            string pctWord = _state.settings.percentDisplay == "used" ? "used" : "left";
             var rowBg = isPrimaryRow ? _palette.BgActiveRow : _palette.BgSurface;
             var rowHover = isPrimaryRow ? _palette.BgActiveRowHover : _palette.BgSurfaceHover;
 
@@ -2377,41 +2727,52 @@ namespace CodexUsage
                 Padding = new Thickness(16, hideEmails ? 13 : 11, 14, hideEmails ? 13 : 11)
             };
 
-            var g = MakeListRowGrid();
-
             var agPills = new List<UIElement>();
             if (!string.IsNullOrEmpty(badgeText))
             {
                 var livePill = UiControls.MakePill(badgeText, _palette.BgSubtleHover, _palette.TextPrimary);
-                livePill.Margin = new Thickness(7, 0, 0, 0);
+                livePill.Margin = new Thickness(0, 2, 5, 2);
                 string ver = (_state.antigravityBinary != null && !string.IsNullOrEmpty(_state.antigravityBinary.version))
                     ? _state.antigravityBinary.version
                     : "agy CLI";
                 livePill.ToolTip = "Live synced via " + ver + " · Updated " + Scoring.FormatTimeAgo(acc.lastSyncedAt, nowMs);
                 agPills.Add(livePill);
             }
-            AddToGrid(g, 0, MakeListIdentityCell(dotColor, title, subTag, agPills, emailSubtitle));
+            var idCell = MakeListIdentityCell(dotColor, title, subTag, agPills, emailSubtitle);
 
+            UIElement col1El, col2El;
             if (isPrimaryRow && acc.status == "error" && norm.ShortWindow == null && norm.WeeklyWindow == null)
             {
                 var ep = UiControls.MakePill("Refresh error", _palette.DangerSoft, _palette.Danger);
                 ep.HorizontalAlignment = HorizontalAlignment.Left;
                 ep.ToolTip = acc.errorMessage;
-                AddToGrid(g, 1, ep);
-                AddToGrid(g, 2, UiControls.MakeText("-", 12, _palette.TextMuted));
+                col1El = ep;
+                col2El = UiControls.MakeText("-", 12, _palette.TextMuted);
             }
             else
             {
-                AddToGrid(g, 1, MakeInlineMeter(norm.ShortWindow, nowMs));
-                AddToGrid(g, 2, MakeInlineMeter(norm.WeeklyWindow, nowMs));
+                col1El = MakeInlineMeter(norm.ShortWindow, nowMs, layout.ListStacked ? 0 : 22);
+                col2El = MakeInlineMeter(norm.WeeklyWindow, nowMs, layout.ListStacked ? 0 : 22);
             }
 
-            var acts = new StackPanel
+            var acts = new WrapPanel
             {
                 Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Right,
+                HorizontalAlignment = layout.ListStacked ? HorizontalAlignment.Left : HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            if (canReorder)
+            {
+                var upBtn = UiControls.MakeContentButton(Icons.ArrowUp(_palette.TextSecondary, 12), _palette, ButtonVariant.Ghost, delegate { HandleMoveAccount(acc.id, -1); }, true, "Move up", 26);
+                upBtn.IsEnabled = idx > 0;
+                upBtn.Margin = new Thickness(0, 2, 2, 2);
+                acts.Children.Add(upBtn);
+
+                var dnBtn = UiControls.MakeContentButton(Icons.ArrowDown(_palette.TextSecondary, 12), _palette, ButtonVariant.Ghost, delegate { HandleMoveAccount(acc.id, 1); }, true, "Move down", 26);
+                dnBtn.IsEnabled = idx < totalAccounts - 1;
+                dnBtn.Margin = new Thickness(0, 2, 4, 2);
+                acts.Children.Add(dnBtn);
+            }
 
             string refreshTip = agCliFound
                 ? ("Synced " + Scoring.FormatTimeAgo(acc.lastSyncedAt, nowMs) + " · click to refresh live")
@@ -2425,7 +2786,7 @@ namespace CodexUsage
                 }, true, refreshTip, 28);
             refOne.IsEnabled = !isRefreshing;
             refOne.Opacity = isRefreshing ? 1.0 : 0.45;
-            refOne.Margin = new Thickness(0, 0, 6, 0);
+            refOne.Margin = new Thickness(0, 2, 6, 2);
             acts.Children.Add(refOne);
 
             if (isPrimaryRow)
@@ -2434,6 +2795,7 @@ namespace CodexUsage
                 actPill.ToolTip = agCliFound
                     ? ("Synced " + Scoring.FormatTimeAgo(acc.lastSyncedAt, nowMs) + " via Antigravity CLI")
                     : "Tracked Antigravity quota";
+                actPill.Margin = new Thickness(0, 2, 0, 2);
                 acts.Children.Add(actPill);
             }
             else if (agDesktopFound || agCliFound)
@@ -2444,26 +2806,39 @@ namespace CodexUsage
                     catch (Exception ex) { ShowToast(ex.Message, true); }
                 }, true, "Open Google Antigravity");
                 openBtn.MinWidth = 74;
+                openBtn.Margin = new Thickness(0, 2, 0, 2);
                 acts.Children.Add(openBtn);
             }
             else
             {
                 var editBtn = UiControls.MakeButton("Edit", _palette, ButtonVariant.Default, delegate { OpenAntigravityEditor(acc); }, true, "Update quota snapshot");
                 editBtn.MinWidth = 74;
+                editBtn.Margin = new Thickness(0, 2, 0, 2);
                 acts.Children.Add(editBtn);
             }
 
             var chevron = new Border
             {
-                Margin = new Thickness(8, 0, 0, 0),
+                Margin = new Thickness(8, 2, 0, 2),
                 Opacity = 0.28,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = Icons.ChevronRight(_palette.TextSecondary, 13)
             };
             acts.Children.Add(chevron);
 
-            AddToGrid(g, 3, acts);
-            rowBorder.Child = g;
+            if (layout.ListStacked)
+            {
+                rowBorder.Child = BuildStackedListRow(idCell, acts, "5-Hour (" + pctWord + ")", col1El, "Weekly (" + pctWord + ")", col2El, layout.CompactTabs);
+            }
+            else
+            {
+                var g = MakeListRowGrid();
+                AddToGrid(g, 0, idCell);
+                AddToGrid(g, 1, col1El);
+                AddToGrid(g, 2, col2El);
+                AddToGrid(g, 3, acts);
+                rowBorder.Child = g;
+            }
             rowOuter.Children.Add(rowBorder);
 
             rowOuter.MouseEnter += delegate
@@ -2496,12 +2871,13 @@ namespace CodexUsage
             List<AccountRecord> agAccounts,
             bool agCliFound,
             bool agDesktopFound,
-            long nowMs)
+            long nowMs,
+            ResponsiveLayout layout)
         {
             bool hideEmails = HideEmails;
             bool multiAccounts = agAccounts.Count > 1;
             int totalCards = agAccounts.Count * 2;
-            int cols = totalCards <= 2 ? 2 : 3;
+            int cols = Math.Max(1, Math.Min(layout.CardCols, totalCards <= 2 ? 2 : layout.CardCols));
             int rows = (int)Math.Ceiling(totalCards / (double)cols);
 
             var grid = new Grid();
@@ -2527,7 +2903,7 @@ namespace CodexUsage
                     acc.snapshot.rateLimitsByLimitId.TryGetValue("partner", out partnerRl);
                 var pNorm = Scoring.NormalizeWindows(partnerRl);
                 var agInfo = acc.snapshot != null ? acc.snapshot.antigravityUsage : null;
-                bool isLiveSource = agInfo != null && string.Equals(agInfo.updateSource, "agy_statusline_live", StringComparison.OrdinalIgnoreCase);
+                bool isLiveSource = agInfo != null && AntigravityBridge.IsLiveUpdateSource(agInfo.updateSource);
 
                 bool customName = !string.IsNullOrWhiteSpace(acc.label) &&
                     !string.Equals(acc.label, "Antigravity", StringComparison.OrdinalIgnoreCase);
@@ -2710,25 +3086,130 @@ namespace CodexUsage
             return card;
         }
 
-        private Border MakeEmptyCardShell()
+        private Border MakeEmptyCardShell(ResponsiveLayout layout)
         {
+            bool compact = layout != null && layout.CompactTabs;
             return new Border
             {
                 Background = _palette.BgSurface,
                 BorderBrush = _palette.BorderSubtle,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(15),
-                Padding = new Thickness(32, 34, 32, 34),
+                Padding = compact ? new Thickness(20, 24, 20, 24) : new Thickness(32, 34, 32, 34),
                 MaxWidth = 540,
-                Margin = new Thickness(0, 28, 0, 0),
-                HorizontalAlignment = HorizontalAlignment.Center
+                Margin = new Thickness(0, compact ? 14 : 28, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Stretch
             };
+        }
+
+        private Border BuildSummaryStripShell(UIElement leftContent, UIElement rightContent, bool stacked)
+        {
+            var strip = new Border
+            {
+                Background = _palette.BgSurface,
+                BorderBrush = _palette.BorderSubtle,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(14, 8, 12, 8),
+                MinHeight = 44,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+
+            if (stacked)
+            {
+                var st = new StackPanel();
+                st.Children.Add(leftContent);
+                var rightWrap = new Border { Margin = new Thickness(0, 6, 0, 0), Child = rightContent };
+                st.Children.Add(rightWrap);
+                strip.Child = st;
+            }
+            else
+            {
+                var dp = new DockPanel();
+                DockPanel.SetDock(rightContent, Dock.Right);
+                dp.Children.Add(rightContent);
+                dp.Children.Add(leftContent);
+                strip.Child = dp;
+            }
+            return strip;
+        }
+
+        private FrameworkElement BuildStackedListRow(
+            UIElement identity,
+            UIElement actions,
+            string col1Label,
+            UIElement col1Content,
+            string col2Label,
+            UIElement col2Content,
+            bool singleColMetrics)
+        {
+            var root = new StackPanel();
+
+            if (singleColMetrics)
+            {
+                root.Children.Add(identity);
+                var actWrap = new Border { Margin = new Thickness(19, 8, 0, 0), Child = actions };
+                root.Children.Add(actWrap);
+            }
+            else
+            {
+                var top = new DockPanel { LastChildFill = true };
+                DockPanel.SetDock(actions, Dock.Right);
+                top.Children.Add(actions);
+                top.Children.Add(identity);
+                root.Children.Add(top);
+            }
+
+            if (singleColMetrics)
+            {
+                var m1 = new StackPanel { Margin = new Thickness(19, 10, 0, 0) };
+                m1.Children.Add(MakeStackedMetricCaption(col1Label));
+                m1.Children.Add(col1Content);
+                root.Children.Add(m1);
+
+                var m2 = new StackPanel { Margin = new Thickness(19, 10, 0, 0) };
+                m2.Children.Add(MakeStackedMetricCaption(col2Label));
+                m2.Children.Add(col2Content);
+                root.Children.Add(m2);
+            }
+            else
+            {
+                var metrics = new Grid { Margin = new Thickness(19, 10, 0, 0) };
+                metrics.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                metrics.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+                metrics.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                var m1 = new StackPanel();
+                m1.Children.Add(MakeStackedMetricCaption(col1Label));
+                m1.Children.Add(col1Content);
+                Grid.SetColumn(m1, 0);
+                metrics.Children.Add(m1);
+
+                var m2 = new StackPanel();
+                m2.Children.Add(MakeStackedMetricCaption(col2Label));
+                m2.Children.Add(col2Content);
+                Grid.SetColumn(m2, 2);
+                metrics.Children.Add(m2);
+
+                root.Children.Add(metrics);
+            }
+
+            return root;
+        }
+
+        private TextBlock MakeStackedMetricCaption(string label)
+        {
+            var tb = UiControls.MakeText(label, 10.5, _palette.TextMuted, FontWeights.Medium);
+            tb.Margin = new Thickness(0, 0, 0, 4);
+            return tb;
         }
 
         private void AddReorderHint()
         {
             var hint = UiControls.MakeText("Use ↑ / ↓ arrows to reorder · Click any account for details", 12, _palette.TextMuted);
             hint.HorizontalAlignment = HorizontalAlignment.Center;
+            hint.TextAlignment = TextAlignment.Center;
+            hint.TextWrapping = TextWrapping.Wrap;
             hint.Margin = new Thickness(0, 10, 0, 0);
             _mainContent.Children.Add(hint);
         }
@@ -2748,6 +3229,7 @@ namespace CodexUsage
             if (showConfigure)
             {
                 var cfg = UiControls.MakeButton("Install / Setup", _palette, ButtonVariant.Default, delegate { OpenSettingsDialog("tools"); }, true);
+                cfg.Margin = new Thickness(10, 0, 0, 0);
                 DockPanel.SetDock(cfg, Dock.Right);
                 dp.Children.Add(cfg);
             }
@@ -2764,29 +3246,19 @@ namespace CodexUsage
             string activeId,
             string provider,
             long nowMs,
-            long nowSec)
+            long nowSec,
+            ResponsiveLayout layout)
         {
-            var strip = new Border
-            {
-                Background = _palette.BgSurface,
-                BorderBrush = _palette.BorderSubtle,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(12),
-                Padding = new Thickness(14, 8, 12, 8),
-                MinHeight = 44,
-                Margin = new Thickness(0, 0, 0, 12)
-            };
-
-            var dp = new DockPanel();
             int readyCount = Scoring.CountReadyAccounts(providerAccounts, nowSec);
             long totalBanked = provider == Providers.Codex ? Scoring.CountTotalBankedResets(providerAccounts) : 0;
 
-            var rightGroup = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var rightGroup = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
             var readyPill = UiControls.MakePill(
                 string.Format("{0}/{1} ready", readyCount, providerAccounts.Count),
                 _palette.BgSubtle,
                 readyCount > 0 ? _palette.TextSecondary : _palette.Warn);
+            readyPill.Margin = new Thickness(0, 2, 0, 2);
             rightGroup.Children.Add(readyPill);
 
             if (totalBanked > 0)
@@ -2797,7 +3269,7 @@ namespace CodexUsage
                     _palette.BankedBg,
                     _palette.Banked,
                     _palette.BankedBorder);
-                bankedPill.Margin = new Thickness(6, 0, 0, 0);
+                bankedPill.Margin = new Thickness(6, 2, 0, 2);
                 bankedPill.ToolTip = "Earned Codex rate-limit reset credits available across your accounts";
                 rightGroup.Children.Add(bankedPill);
             }
@@ -2807,16 +3279,34 @@ namespace CodexUsage
                 Width = 1,
                 Height = 16,
                 Background = _palette.BorderSubtle,
-                Margin = new Thickness(10, 0, 10, 0),
+                Margin = new Thickness(10, 2, 10, 2),
                 VerticalAlignment = VerticalAlignment.Center
             });
 
-            if (best != null)
+            bool isRefreshingTab = providerAccounts.Any(a => a.status == "refreshing");
+            if (provider == Providers.Claude || best == null)
+            {
+                var refStripBtn = UiControls.MakeContentButton(
+                    UiControls.MakeIconLabel(
+                        Icons.Refresh(_palette.Accent, 11),
+                        isRefreshingTab ? "Refreshing…" : "Refresh",
+                        _palette.Accent, 12, FontWeights.SemiBold),
+                    _palette, ButtonVariant.SoftAccent,
+                    delegate { TriggerRefreshActiveTab(); }, true,
+                    "Refresh all accounts in this tab");
+                refStripBtn.MinWidth = 84;
+                refStripBtn.IsEnabled = !isRefreshingTab;
+                refStripBtn.Margin = new Thickness(0, 2, 0, 2);
+                rightGroup.Children.Add(refStripBtn);
+            }
+            else
             {
                 bool alreadyActive = best.Account.id == activeId;
                 if (alreadyActive)
                 {
-                    rightGroup.Children.Add(UiControls.MakeActiveBadge(_palette, 84));
+                    var badge = UiControls.MakeActiveBadge(_palette, 84);
+                    badge.Margin = new Thickness(0, 2, 0, 2);
+                    rightGroup.Children.Add(badge);
                 }
                 else
                 {
@@ -2830,29 +3320,12 @@ namespace CodexUsage
                         provider == Providers.Grok ? "Switch ~/.grok to " + best.Account.label : "Switch ~/.codex to " + best.Account.label);
                     swBtn.MinWidth = 84;
                     swBtn.IsEnabled = _switchingId == null;
+                    swBtn.Margin = new Thickness(0, 2, 0, 2);
                     rightGroup.Children.Add(swBtn);
                 }
             }
-            else
-            {
-                bool isRefreshingTab = providerAccounts.Any(a => a.status == "refreshing");
-                var refStripBtn = UiControls.MakeContentButton(
-                    UiControls.MakeIconLabel(
-                        Icons.Refresh(_palette.Accent, 11),
-                        isRefreshingTab ? "Refreshing…" : "Refresh",
-                        _palette.Accent, 12, FontWeights.SemiBold),
-                    _palette, ButtonVariant.SoftAccent,
-                    delegate { TriggerRefreshActiveTab(); }, true,
-                    "Refresh all accounts in this tab");
-                refStripBtn.MinWidth = 84;
-                refStripBtn.IsEnabled = !isRefreshingTab;
-                rightGroup.Children.Add(refStripBtn);
-            }
 
-            DockPanel.SetDock(rightGroup, Dock.Right);
-            dp.Children.Add(rightGroup);
-
-            var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var left = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             if (best == null)
             {
                 AccountRecord soonestAcc = null;
@@ -2868,25 +3341,26 @@ namespace CodexUsage
                 }
                 var cd = Scoring.FormatResetCountdown(soonestTs, nowMs);
                 bool isDue = soonestAcc != null && cd != null && cd.IsPast;
-                left.Children.Add(new Border { Margin = new Thickness(0, 0, 6, 0), Child = Icons.Clock(isDue ? _palette.Info : _palette.Warn, 13) });
+                left.Children.Add(new Border { Margin = new Thickness(0, 2, 6, 2), VerticalAlignment = VerticalAlignment.Center, Child = Icons.Clock(isDue ? _palette.Info : _palette.Warn, 13) });
 
                 var eye = UiControls.MakeText(soonestAcc != null && cd != null ? (isDue ? "Reset due" : "Next reset") : "Status", 12, _palette.TextMuted, FontWeights.Medium);
-                eye.Margin = new Thickness(0, 0, 10, 0);
+                eye.Margin = new Thickness(0, 2, 10, 2);
                 left.Children.Add(eye);
 
                 if (soonestAcc != null && cd != null)
                 {
                     var dot = UiControls.MakeDot(_palette.SwatchBrush(soonestAcc.color), 8);
-                    dot.Margin = new Thickness(0, 0, 7, 0);
+                    dot.Margin = new Thickness(0, 2, 7, 2);
                     left.Children.Add(dot);
 
                     var name = UiControls.MakeText(soonestAcc.label, 13, _palette.TextPrimary, FontWeights.SemiBold);
-                    name.Margin = new Thickness(0, 0, 10, 0);
+                    name.Margin = new Thickness(0, 2, 10, 2);
                     left.Children.Add(name);
 
                     var cdTb = UiControls.MakeText(
                         isDue ? ("passed " + cd.ExactLocal + " · click Refresh") : ("in " + cd.Label + " · " + cd.ExactLocal),
                         12.5, isDue ? _palette.Info : _palette.TextSecondary);
+                    cdTb.Margin = new Thickness(0, 2, 0, 2);
                     if (soonestTs.HasValue)
                     {
                         long capturedTs = soonestTs.Value;
@@ -2905,37 +3379,40 @@ namespace CodexUsage
                 }
                 else
                 {
-                    left.Children.Add(UiControls.MakeText("Refresh to check live quota", 13, _palette.TextPrimary, FontWeights.SemiBold));
+                    var refMsg = UiControls.MakeText("Refresh to check live quota", 13, _palette.TextPrimary, FontWeights.SemiBold);
+                    refMsg.Margin = new Thickness(0, 2, 0, 2);
+                    left.Children.Add(refMsg);
                 }
             }
             else
             {
-                left.Children.Add(new Border { Margin = new Thickness(0, 0, 6, 0), Child = Icons.Sparkles(_palette.Accent, 13) });
+                left.Children.Add(new Border { Margin = new Thickness(0, 2, 6, 2), VerticalAlignment = VerticalAlignment.Center, Child = Icons.Sparkles(_palette.Accent, 13) });
 
                 var eye = UiControls.MakeText("Best right now", 12, _palette.TextMuted, FontWeights.Medium);
-                eye.Margin = new Thickness(0, 0, 10, 0);
+                eye.Margin = new Thickness(0, 2, 10, 2);
                 left.Children.Add(eye);
 
                 var dot = UiControls.MakeDot(_palette.SwatchBrush(best.Account.color), 8);
-                dot.Margin = new Thickness(0, 0, 7, 0);
+                dot.Margin = new Thickness(0, 2, 7, 2);
                 left.Children.Add(dot);
 
                 var name = UiControls.MakeText(best.Account.label, 13, _palette.TextPrimary, FontWeights.SemiBold);
-                name.Margin = new Thickness(0, 0, 10, 0);
+                name.Margin = new Thickness(0, 2, 10, 2);
                 left.Children.Add(name);
 
                 bool showUsed = _state != null && _state.settings != null && _state.settings.percentDisplay == "used";
                 string bestReason = Scoring.FormatScoreReason(best.Account, best.Score, showUsed);
-                left.Children.Add(UiControls.MakeText(bestReason, 12.5, _palette.TextSecondary));
+                var reasonTb = UiControls.MakeText(bestReason, 12.5, _palette.TextSecondary);
+                reasonTb.Margin = new Thickness(0, 2, 0, 2);
+                left.Children.Add(reasonTb);
             }
 
-            dp.Children.Add(left);
-            strip.Child = dp;
-            _mainContent.Children.Add(strip);
+            _mainContent.Children.Add(BuildSummaryStripShell(left, rightGroup, layout.StripStacked));
         }
 
-        private void RenderCompactList(List<AccountRecord> accounts, string activeId, string bestId, long nowMs)
+        private void RenderCompactList(List<AccountRecord> accounts, string activeId, string bestId, string provider, long nowMs, ResponsiveLayout layout)
         {
+            bool isClaude = provider == Providers.Claude;
             var panel = new Border
             {
                 Background = _palette.BgSurface,
@@ -2950,39 +3427,43 @@ namespace CodexUsage
             bool canReorder = _state.settings.sortMode == "custom";
             bool hideEmails = HideEmails;
 
-            var hdrBorder = new Border
+            if (!layout.ListStacked)
             {
-                BorderBrush = _palette.BorderSubtle,
-                BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(16, 10, 16, 10)
-            };
-            var hdrGrid = MakeListRowGrid();
-            AddToGrid(hdrGrid, 0, UiControls.MakeText("Account", 11, _palette.TextMuted, FontWeights.SemiBold));
-            AddToGrid(hdrGrid, 1, UiControls.MakeText("5-Hour (" + pctWord + ")", 11, _palette.TextMuted, FontWeights.SemiBold));
-            AddToGrid(hdrGrid, 2, UiControls.MakeText("Weekly (" + pctWord + ")", 11, _palette.TextMuted, FontWeights.SemiBold));
-            var stHdr = UiControls.MakeText("Status", 11, _palette.TextMuted, FontWeights.SemiBold);
-            stHdr.HorizontalAlignment = HorizontalAlignment.Right;
-            stHdr.Margin = new Thickness(0, 0, 22, 0);
-            AddToGrid(hdrGrid, 3, stHdr);
-            hdrBorder.Child = hdrGrid;
-            stack.Children.Add(hdrBorder);
+                var hdrBorder = new Border
+                {
+                    BorderBrush = _palette.BorderSubtle,
+                    BorderThickness = new Thickness(0, 0, 0, 1),
+                    Padding = new Thickness(16, 10, 16, 10)
+                };
+                var hdrGrid = MakeListRowGrid();
+                AddToGrid(hdrGrid, 0, UiControls.MakeText("Account", 11, _palette.TextMuted, FontWeights.SemiBold));
+                AddToGrid(hdrGrid, 1, UiControls.MakeText("5-Hour (" + pctWord + ")", 11, _palette.TextMuted, FontWeights.SemiBold));
+                AddToGrid(hdrGrid, 2, UiControls.MakeText("Weekly (" + pctWord + ")", 11, _palette.TextMuted, FontWeights.SemiBold));
+                var stHdr = UiControls.MakeText("Status", 11, _palette.TextMuted, FontWeights.SemiBold);
+                stHdr.HorizontalAlignment = HorizontalAlignment.Right;
+                stHdr.Margin = new Thickness(0, 0, 22, 0);
+                AddToGrid(hdrGrid, 3, stHdr);
+                hdrBorder.Child = hdrGrid;
+                stack.Children.Add(hdrBorder);
+            }
 
             for (int i = 0; i < accounts.Count; i++)
             {
                 var acc = accounts[i];
                 int idx = i;
-                bool isActive = acc.id == activeId;
+                bool isActive = !isClaude && acc.id == activeId;
                 bool isBest = acc.id == bestId;
                 bool isRefreshing = acc.status == "refreshing";
                 var rl = acc.snapshot != null ? acc.snapshot.rateLimits : null;
                 var norm = Scoring.NormalizeWindows(rl);
-                long bankedCount = Scoring.GetBankedResetCount(acc);
+                long bankedCount = isClaude ? 0 : Scoring.GetBankedResetCount(acc);
 
-                var rowBg = isActive ? _palette.BgActiveRow : _palette.BgSurface;
-                var rowHover = isActive ? _palette.BgActiveRowHover : _palette.BgSurfaceHover;
+                bool highlightRow = isActive || (isClaude && i == 0);
+                var rowBg = highlightRow ? _palette.BgActiveRow : _palette.BgSurface;
+                var rowHover = highlightRow ? _palette.BgActiveRowHover : _palette.BgSurfaceHover;
 
                 var rowOuter = new Grid { Background = rowBg, Cursor = Cursors.Hand };
-                if (isActive)
+                if (highlightRow)
                 {
                     rowOuter.Children.Add(new Border
                     {
@@ -3001,14 +3482,19 @@ namespace CodexUsage
                     Padding = new Thickness(16, hideEmails ? 13 : 11, 14, hideEmails ? 13 : 11)
                 };
 
-                var g = MakeListRowGrid();
-
-                var codexPills = new List<UIElement>();
-                if (isBest)
+                var pills = new List<UIElement>();
+                if (isBest && (!isClaude || accounts.Count > 1))
                 {
                     var bp = UiControls.MakePill("Best", _palette.BgSubtleHover, _palette.TextPrimary);
-                    bp.Margin = new Thickness(7, 0, 0, 0);
-                    codexPills.Add(bp);
+                    bp.Margin = new Thickness(0, 2, 5, 2);
+                    pills.Add(bp);
+                }
+                if (isClaude)
+                {
+                    var livePill = UiControls.MakePill("Live", _palette.BgSubtleHover, _palette.TextPrimary);
+                    livePill.Margin = new Thickness(0, 2, 5, 2);
+                    livePill.ToolTip = "Live synced via Claude Code · Updated " + Scoring.FormatTimeAgo(acc.lastSyncedAt, nowMs);
+                    pills.Add(livePill);
                 }
                 if (bankedCount > 0)
                 {
@@ -3019,53 +3505,55 @@ namespace CodexUsage
                         _palette.Banked,
                         _palette.BankedBorder,
                         10.5);
-                    bkp.Margin = new Thickness(6, 0, 0, 0);
+                    bkp.Margin = new Thickness(0, 2, 5, 2);
                     bkp.ToolTip = "Click account to view or use banked rate-limit reset";
-                    codexPills.Add(bkp);
+                    pills.Add(bkp);
                 }
-                AddToGrid(g, 0, MakeListIdentityCell(
+                var idCell = MakeListIdentityCell(
                     acc.color,
                     acc.label,
-                    Scoring.FormatPlanLabel(acc.planType, Providers.Codex),
-                    codexPills,
-                    !hideEmails ? (acc.email ?? "Signed-in ChatGPT account") : null));
+                    Scoring.FormatPlanLabel(acc.planType, provider),
+                    pills,
+                    !hideEmails ? (acc.email ?? (isClaude ? "Signed-in Claude account" : "Signed-in ChatGPT account")) : null);
 
+                UIElement col1El, col2El;
                 if (acc.status == "auth_expired")
                 {
                     var exPill = UiControls.MakePill("Expired", _palette.DangerSoft, _palette.Danger);
                     exPill.HorizontalAlignment = HorizontalAlignment.Left;
-                    AddToGrid(g, 1, exPill);
-                    AddToGrid(g, 2, UiControls.MakeText("-", 12, _palette.TextMuted));
+                    col1El = exPill;
+                    col2El = UiControls.MakeText("-", 12, _palette.TextMuted);
                 }
                 else if (acc.status == "error")
                 {
                     var ep = UiControls.MakePill("Refresh error", _palette.DangerSoft, _palette.Danger);
                     ep.HorizontalAlignment = HorizontalAlignment.Left;
                     ep.ToolTip = acc.errorMessage;
-                    AddToGrid(g, 1, ep);
-                    AddToGrid(g, 2, UiControls.MakeText("-", 12, _palette.TextMuted));
+                    col1El = ep;
+                    col2El = UiControls.MakeText("-", 12, _palette.TextMuted);
                 }
                 else
                 {
-                    AddToGrid(g, 1, MakeInlineMeter(norm.ShortWindow, nowMs));
-                    AddToGrid(g, 2, MakeInlineMeter(norm.WeeklyWindow, nowMs));
+                    col1El = MakeInlineMeter(norm.ShortWindow, nowMs, layout.ListStacked ? 0 : 22);
+                    col2El = MakeInlineMeter(norm.WeeklyWindow, nowMs, layout.ListStacked ? 0 : 22);
                 }
 
-                var acts = new StackPanel
+                var acts = new WrapPanel
                 {
                     Orientation = Orientation.Horizontal,
-                    HorizontalAlignment = HorizontalAlignment.Right,
+                    HorizontalAlignment = layout.ListStacked ? HorizontalAlignment.Left : HorizontalAlignment.Right,
                     VerticalAlignment = VerticalAlignment.Center
                 };
                 if (canReorder)
                 {
                     var upBtn = UiControls.MakeContentButton(Icons.ArrowUp(_palette.TextSecondary, 12), _palette, ButtonVariant.Ghost, delegate { HandleMoveAccount(acc.id, -1); }, true, "Move up", 26);
                     upBtn.IsEnabled = idx > 0;
+                    upBtn.Margin = new Thickness(0, 2, 2, 2);
                     acts.Children.Add(upBtn);
 
                     var dnBtn = UiControls.MakeContentButton(Icons.ArrowDown(_palette.TextSecondary, 12), _palette, ButtonVariant.Ghost, delegate { HandleMoveAccount(acc.id, 1); }, true, "Move down", 26);
                     dnBtn.IsEnabled = idx < accounts.Count - 1;
-                    dnBtn.Margin = new Thickness(0, 0, 2, 0);
+                    dnBtn.Margin = new Thickness(0, 2, 4, 2);
                     acts.Children.Add(dnBtn);
                 }
 
@@ -3074,19 +3562,38 @@ namespace CodexUsage
                     _palette, ButtonVariant.Ghost, delegate { TriggerRefreshOne(acc.id); }, true, "Refresh account", 28);
                 refOne.IsEnabled = !isRefreshing;
                 refOne.Opacity = isRefreshing ? 1.0 : 0.45;
-                refOne.Margin = new Thickness(0, 0, 6, 0);
+                refOne.Margin = new Thickness(0, 2, 6, 2);
                 acts.Children.Add(refOne);
 
-                if (acc.status == "auth_expired")
+                if (isClaude)
+                {
+                    if (highlightRow)
+                    {
+                        var liveBadge = UiControls.MakeActiveBadge(_palette, 74);
+                        liveBadge.ToolTip = "Synced " + Scoring.FormatTimeAgo(acc.lastSyncedAt, nowMs) + " via Claude Code";
+                        liveBadge.Margin = new Thickness(0, 2, 0, 2);
+                        acts.Children.Add(liveBadge);
+                    }
+                    else
+                    {
+                        var detBtn = UiControls.MakeButton("Details", _palette, ButtonVariant.Default, delegate { OpenDetailDialog(acc.id); }, true, "Inspect Claude quota breakdown & settings");
+                        detBtn.MinWidth = 74;
+                        detBtn.Margin = new Thickness(0, 2, 0, 2);
+                        acts.Children.Add(detBtn);
+                    }
+                }
+                else if (acc.status == "auth_expired")
                 {
                     var reBtn = UiControls.MakeButton("Re-auth", _palette, ButtonVariant.Danger, delegate { OpenAddDialog(acc); }, true);
                     reBtn.MinWidth = 74;
+                    reBtn.Margin = new Thickness(0, 2, 0, 2);
                     acts.Children.Add(reBtn);
                 }
                 else if (isActive)
                 {
                     var actPill = UiControls.MakeActiveBadge(_palette, 74);
                     actPill.ToolTip = "Currently active in ~/.codex/auth.json";
+                    actPill.Margin = new Thickness(0, 2, 0, 2);
                     acts.Children.Add(actPill);
                 }
                 else
@@ -3097,20 +3604,32 @@ namespace CodexUsage
                         "Set active in ~/.codex/auth.json");
                     swBtn.MinWidth = 74;
                     swBtn.IsEnabled = _switchingId == null;
+                    swBtn.Margin = new Thickness(0, 2, 0, 2);
                     acts.Children.Add(swBtn);
                 }
 
                 var chevron = new Border
                 {
-                    Margin = new Thickness(8, 0, 0, 0),
+                    Margin = new Thickness(8, 2, 0, 2),
                     Opacity = 0.28,
                     VerticalAlignment = VerticalAlignment.Center,
                     Child = Icons.ChevronRight(_palette.TextSecondary, 13)
                 };
                 acts.Children.Add(chevron);
 
-                AddToGrid(g, 3, acts);
-                rowBorder.Child = g;
+                if (layout.ListStacked)
+                {
+                    rowBorder.Child = BuildStackedListRow(idCell, acts, "5-Hour (" + pctWord + ")", col1El, "Weekly (" + pctWord + ")", col2El, layout.CompactTabs);
+                }
+                else
+                {
+                    var g = MakeListRowGrid();
+                    AddToGrid(g, 0, idCell);
+                    AddToGrid(g, 1, col1El);
+                    AddToGrid(g, 2, col2El);
+                    AddToGrid(g, 3, acts);
+                    rowBorder.Child = g;
+                }
                 rowOuter.Children.Add(rowBorder);
 
                 rowOuter.MouseEnter += delegate
@@ -3181,33 +3700,28 @@ namespace CodexUsage
 
             var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
 
-            var nameGrid = new Grid
+            var nameWrap = new WrapPanel
             {
-                HorizontalAlignment = HorizontalAlignment.Left,
+                Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            nameGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            nameGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var nameTb = UiControls.MakeText(label, 13.5, _palette.TextPrimary, FontWeights.SemiBold, false, true);
             if (!string.IsNullOrEmpty(label) && label.Length > 16) nameTb.ToolTip = label;
-            Grid.SetColumn(nameTb, 0);
-            nameGrid.Children.Add(nameTb);
+            nameTb.Margin = new Thickness(0, 1, 7, 1);
+            nameWrap.Children.Add(nameTb);
 
-            var metaPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             if (!string.IsNullOrEmpty(subTag))
             {
                 var tagTb = UiControls.MakeText(subTag, 11, _palette.TextMuted, FontWeights.Medium);
-                tagTb.Margin = new Thickness(7, 1, 0, 0);
-                metaPanel.Children.Add(tagTb);
+                tagTb.Margin = new Thickness(0, 2, 6, 1);
+                nameWrap.Children.Add(tagTb);
             }
             if (pills != null)
             {
-                foreach (var p in pills) metaPanel.Children.Add(p);
+                foreach (var p in pills) nameWrap.Children.Add(p);
             }
-            Grid.SetColumn(metaPanel, 1);
-            nameGrid.Children.Add(metaPanel);
-            textStack.Children.Add(nameGrid);
+            textStack.Children.Add(nameWrap);
 
             if (!string.IsNullOrEmpty(emailSubtitle))
             {
@@ -3254,7 +3768,7 @@ namespace CodexUsage
             return g;
         }
 
-        private FrameworkElement MakeInlineMeter(RateLimitWindow win, long nowMs)
+        private FrameworkElement MakeInlineMeter(RateLimitWindow win, long nowMs, double rightMargin = 22)
         {
             if (win == null)
             {
@@ -3269,7 +3783,7 @@ namespace CodexUsage
 
             var wrap = new StackPanel
             {
-                Margin = new Thickness(0, 0, 22, 0),
+                Margin = new Thickness(0, 0, rightMargin, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
             var top = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
@@ -3321,11 +3835,12 @@ namespace CodexUsage
             return eb;
         }
 
-        private void RenderCompactCards(List<AccountRecord> accounts, string activeId, string bestId, long nowMs)
+        private void RenderCompactCards(List<AccountRecord> accounts, string activeId, string bestId, string provider, long nowMs, ResponsiveLayout layout)
         {
+            bool isClaude = provider == Providers.Claude;
             bool canReorder = _state.settings.sortMode == "custom";
             bool hideEmails = HideEmails;
-            int cols = 3;
+            int cols = layout.CardCols;
             int rows = (int)Math.Ceiling(accounts.Count / (double)cols);
 
             var grid = new Grid();
@@ -3344,16 +3859,17 @@ namespace CodexUsage
             {
                 var acc = accounts[i];
                 int idx = i;
-                bool isActive = acc.id == activeId;
+                bool isActive = !isClaude && acc.id == activeId;
                 bool isBest = acc.id == bestId;
                 bool isRefreshing = acc.status == "refreshing";
                 var rl = acc.snapshot != null ? acc.snapshot.rateLimits : null;
                 var norm = Scoring.NormalizeWindows(rl);
-                long bankedCount = Scoring.GetBankedResetCount(acc);
+                long bankedCount = isClaude ? 0 : Scoring.GetBankedResetCount(acc);
 
-                var normalBg = isActive ? _palette.BgActiveRow : _palette.BgSurface;
-                var hoverBg = isActive ? _palette.BgActiveRowHover : _palette.BgSurfaceHover;
-                var normalBorder = isActive ? _palette.AccentBorder : _palette.BorderSubtle;
+                bool highlightCard = isActive || (isClaude && i == 0);
+                var normalBg = highlightCard ? _palette.BgActiveRow : _palette.BgSurface;
+                var hoverBg = highlightCard ? _palette.BgActiveRowHover : _palette.BgSurfaceHover;
+                var normalBorder = highlightCard ? _palette.AccentBorder : _palette.BorderSubtle;
 
                 var card = new Border
                 {
@@ -3372,16 +3888,24 @@ namespace CodexUsage
 
                 var hdrStack = new StackPanel();
                 var topRow = new DockPanel();
-                var rightBadges = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
+                var rightBadges = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 0, 0) };
                 if (bankedCount > 0)
                 {
                     var bkp = UiControls.MakeIconPill(Icons.Zap(_palette.Banked, 10), bankedCount + " banked", _palette.BankedBg, _palette.Banked, _palette.BankedBorder, 10.5);
-                    bkp.Margin = new Thickness(0, 0, isBest ? 5 : 0, 0);
+                    bkp.Margin = new Thickness(0, 1, isBest ? 5 : 0, 1);
                     rightBadges.Children.Add(bkp);
                 }
-                if (isBest)
+                if (isBest && (!isClaude || accounts.Count > 1))
                 {
-                    rightBadges.Children.Add(UiControls.MakePill("Best", _palette.BgSubtleHover, _palette.TextPrimary));
+                    var bp = UiControls.MakePill("Best", _palette.BgSubtleHover, _palette.TextPrimary);
+                    bp.Margin = new Thickness(0, 1, isClaude ? 5 : 0, 1);
+                    rightBadges.Children.Add(bp);
+                }
+                if (isClaude)
+                {
+                    var lp = UiControls.MakePill("Live", _palette.BgSubtleHover, _palette.TextPrimary);
+                    lp.Margin = new Thickness(0, 1, 0, 1);
+                    rightBadges.Children.Add(lp);
                 }
                 if (rightBadges.Children.Count > 0)
                 {
@@ -3389,12 +3913,12 @@ namespace CodexUsage
                     topRow.Children.Add(rightBadges);
                 }
 
-                topRow.Children.Add(MakeCardTitleGroup(acc.color, acc.label, Scoring.FormatPlanLabel(acc.planType, Providers.Codex)));
+                topRow.Children.Add(MakeCardTitleGroup(acc.color, acc.label, Scoring.FormatPlanLabel(acc.planType, provider)));
                 hdrStack.Children.Add(topRow);
 
                 if (!hideEmails)
                 {
-                    var emailTb = UiControls.MakeText(acc.email ?? "Signed-in ChatGPT account", 12, _palette.TextMuted, null, false, true);
+                    var emailTb = UiControls.MakeText(acc.email ?? (isClaude ? "Signed-in Claude account" : "Signed-in ChatGPT account"), 12, _palette.TextMuted, null, false, true);
                     emailTb.Margin = new Thickness(16, 2, 0, 12);
                     emailTb.HorizontalAlignment = HorizontalAlignment.Left;
                     hdrStack.Children.Add(emailTb);
@@ -3427,12 +3951,30 @@ namespace CodexUsage
                 Grid.SetRow(midStack, 1);
                 body.Children.Add(midStack);
 
-                var foot = new DockPanel();
-                var rightFoot = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-                if (isActive)
+                var foot = new DockPanel { LastChildFill = true };
+                var rightFoot = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+                if (isClaude)
+                {
+                    if (highlightCard)
+                    {
+                        var liveBadge = UiControls.MakeActiveBadge(_palette, 74);
+                        liveBadge.ToolTip = "Synced " + Scoring.FormatTimeAgo(acc.lastSyncedAt, nowMs) + " via Claude Code";
+                        liveBadge.Margin = new Thickness(0, 2, 0, 2);
+                        rightFoot.Children.Add(liveBadge);
+                    }
+                    else
+                    {
+                        var detBtn = UiControls.MakeButton("Details", _palette, ButtonVariant.Default, delegate { OpenDetailDialog(acc.id); }, true, "Inspect Claude quota breakdown & settings");
+                        detBtn.MinWidth = 74;
+                        detBtn.Margin = new Thickness(0, 2, 0, 2);
+                        rightFoot.Children.Add(detBtn);
+                    }
+                }
+                else if (isActive)
                 {
                     var pill = UiControls.MakeActiveBadge(_palette, 74);
                     pill.ToolTip = "Currently active in ~/.codex/auth.json";
+                    pill.Margin = new Thickness(0, 2, 0, 2);
                     rightFoot.Children.Add(pill);
                 }
                 else
@@ -3442,31 +3984,35 @@ namespace CodexUsage
                         _palette, ButtonVariant.Default, delegate { HandleSetActive(acc.id); }, true);
                     sw.MinWidth = 74;
                     sw.IsEnabled = _switchingId == null && acc.status != "auth_expired";
+                    sw.Margin = new Thickness(0, 2, 0, 2);
                     rightFoot.Children.Add(sw);
                 }
                 DockPanel.SetDock(rightFoot, Dock.Right);
                 foot.Children.Add(rightFoot);
 
-                var leftFoot = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                var leftFoot = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
                 var rf = UiControls.MakeContentButton(
                     isRefreshing ? (object)UiControls.MakeText("…", 12, _palette.TextSecondary) : Icons.Refresh(_palette.TextSecondary, 13),
                     _palette, ButtonVariant.Ghost, delegate { TriggerRefreshOne(acc.id); }, true, "Refresh", 28);
                 rf.IsEnabled = !isRefreshing;
                 rf.Opacity = isRefreshing ? 1.0 : 0.55;
+                rf.Margin = new Thickness(0, 2, 0, 2);
                 leftFoot.Children.Add(rf);
 
                 if (canReorder)
                 {
                     var up = UiControls.MakeContentButton(Icons.ArrowUp(_palette.TextSecondary, 12), _palette, ButtonVariant.Ghost, delegate { HandleMoveAccount(acc.id, -1); }, true, "Move up", 26);
                     up.IsEnabled = idx > 0;
+                    up.Margin = new Thickness(0, 2, 0, 2);
                     leftFoot.Children.Add(up);
                     var dn = UiControls.MakeContentButton(Icons.ArrowDown(_palette.TextSecondary, 12), _palette, ButtonVariant.Ghost, delegate { HandleMoveAccount(acc.id, 1); }, true, "Move down", 26);
                     dn.IsEnabled = idx < accounts.Count - 1;
+                    dn.Margin = new Thickness(0, 2, 0, 2);
                     leftFoot.Children.Add(dn);
                 }
 
                 var detailsHint = UiControls.MakeText("Details", 11.5, _palette.TextMuted);
-                detailsHint.Margin = new Thickness(4, 0, 0, 0);
+                detailsHint.Margin = new Thickness(4, 2, 0, 2);
                 detailsHint.Opacity = 0.0;
                 leftFoot.Children.Add(detailsHint);
 
@@ -3478,7 +4024,7 @@ namespace CodexUsage
                 card.MouseEnter += delegate
                 {
                     card.Background = hoverBg;
-                    if (!isActive) card.BorderBrush = _palette.BorderStrong;
+                    if (!highlightCard) card.BorderBrush = _palette.BorderStrong;
                     rf.Opacity = 1.0;
                     detailsHint.Opacity = 0.85;
                 };

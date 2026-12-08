@@ -75,37 +75,31 @@ if ($LASTEXITCODE -ne 0) { throw "Compilation of Quota Desk.exe failed." }
 $sizeKb = [math]::Round((Get-Item $exePath).Length / 1KB, 1)
 Write-Host "Built $exePath ($sizeKb KB)"
 
-Write-Host "Compiling native Windows Installer (Install / Repair / Uninstall): $setupExePath"
-$setupSources = @(
-    (Join-Path $root "src\Models.cs"),
-    (Join-Path $root "src\Scoring.cs"),
-    (Join-Path $root "src\ThemePalette.cs"),
-    (Join-Path $root "src\Icons.cs"),
-    (Join-Path $root "src\Controls.cs"),
-    (Join-Path $root "installer\InstallerCore.cs"),
-    (Join-Path $root "installer\SetupWindow.cs")
-)
-$setupArgs = @(
-    "/nologo",
-    "/optimize+",
-    "/target:winexe",
-    "/platform:x64",
-    "/out:$setupExePath",
-    "/win32icon:$iconPath",
-    "/win32manifest:$manifestPath",
-    "/resource:$exePath,UsageChecker.Payload.exe",
-    "/r:$wpf\PresentationFramework.dll",
-    "/r:$wpf\PresentationCore.dll",
-    "/r:$wpf\WindowsBase.dll",
-    "/r:$fw\System.Xaml.dll",
-    "/r:$fw\System.Web.Extensions.dll",
-    "/r:$fw\System.Windows.Forms.dll",
-    "/r:$fw\System.Core.dll",
-    "/r:$fw\System.dll"
-) + $setupSources
+Write-Host "Building Inno Setup 6 installer: $setupExePath"
+$modelsText = Get-Content -Path (Join-Path $root "src\Models.cs") -Raw
+$appVersion = "1.0.0"
+if ($modelsText -match 'public const string Version = "([^"]+)";') {
+    $appVersion = $Matches[1]
+}
+$issPath = Join-Path $root "installer\QuotaDesk.iss"
+if (-not (Test-Path $issPath)) { throw "Inno Setup script not found: $issPath" }
 
-& $csc @setupArgs
-if ($LASTEXITCODE -ne 0) { throw "Compilation of Quota Desk Setup.exe failed." }
+$isccCandidates = @(
+    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+    "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+)
+$iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) {
+    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $iscc = $cmd.Source }
+}
+if (-not $iscc) {
+    throw "Inno Setup 6 compiler (ISCC.exe) was not found. Install it with: winget install --id JRSoftware.InnoSetup --exact"
+}
+
+& $iscc "/Q" "/DAppVersion=$appVersion" $issPath
+if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation of Quota Desk Setup.exe failed." }
 
 $setupSizeKb = [math]::Round((Get-Item $setupExePath).Length / 1KB, 1)
 Write-Host "Built $setupExePath ($setupSizeKb KB)"

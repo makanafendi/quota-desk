@@ -21,6 +21,7 @@ namespace CodexUsage
         private readonly NativeDpapiVault _vault;
         private readonly object _stateLock = new object();
         private readonly object _binaryCacheLock = new object();
+        private readonly object _backupCacheLock = new object();
         private readonly ConcurrentDictionary<string, bool> _inFlightRefreshes = new ConcurrentDictionary<string, bool>();
         private readonly ConcurrentDictionary<string, ActiveLoginEntry> _activeLogins = new ConcurrentDictionary<string, ActiveLoginEntry>();
         private readonly SemaphoreSlim _antigravityLiveGate = new SemaphoreSlim(1, 1);
@@ -41,6 +42,11 @@ namespace CodexUsage
         private CodexBinaryInfo _cachedAgBin;
         private CodexBinaryInfo _cachedClaudeBin;
         private string _lastAuthFilesStamp;
+        private bool? _cachedEncryptionAvailable;
+        private string _codexBackupsStamp;
+        private List<BackupInfo> _cachedCodexBackups;
+        private string _grokBackupsStamp;
+        private List<BackupInfo> _cachedGrokBackups;
 
         public event Action<DashboardState> StateChanged;
         public event Action<LoginSessionEvent> LoginEvent;
@@ -157,30 +163,29 @@ namespace CodexUsage
             {
                 _binaryCacheAtMs = 0;
                 _binaryCacheKey = null;
+                _cachedCodexBin = null;
+                _cachedGrokBin = null;
+                _cachedCursorBin = null;
+                _cachedAgBin = null;
+                _cachedClaudeBin = null;
             }
         }
 
         private void EnsureBinaryCache(
             AppSettings settings,
+            bool skipScanIfCold,
             out CodexBinaryInfo codexBin,
             out CodexBinaryInfo grokBin,
             out CodexBinaryInfo cursorBin,
             out CodexBinaryInfo agBin,
             out CodexBinaryInfo claudeBin)
         {
-            string key = string.Join("|", new[]
-            {
-                settings.customCodexPath ?? "",
-                settings.customGrokPath ?? "",
-                settings.customCursorPath ?? "",
-                settings.customAntigravityPath ?? "",
-                settings.customClaudePath ?? ""
-            });
+            string key = MakeBinaryPathsKey(settings);
             long nowMs = JsonUtil.UnixNowMs();
 
             lock (_binaryCacheLock)
             {
-                if (_binaryCacheKey == key && (nowMs - _binaryCacheAtMs) < 30000 && _cachedCodexBin != null)
+                if (_binaryCacheKey == key && (nowMs - _binaryCacheAtMs) < 300000 && _cachedCodexBin != null)
                 {
                     codexBin = _cachedCodexBin;
                     grokBin = _cachedGrokBin;
@@ -189,6 +194,25 @@ namespace CodexUsage
                     claudeBin = _cachedClaudeBin;
                     return;
                 }
+                if (skipScanIfCold && _cachedCodexBin != null)
+                {
+                    codexBin = _cachedCodexBin;
+                    grokBin = _cachedGrokBin;
+                    cursorBin = _cachedCursorBin;
+                    agBin = _cachedAgBin;
+                    claudeBin = _cachedClaudeBin;
+                    return;
+                }
+            }
+
+            if (skipScanIfCold)
+            {
+                codexBin = new CodexBinaryInfo { found = false };
+                grokBin = new CodexBinaryInfo { found = false };
+                cursorBin = new CodexBinaryInfo { found = false };
+                agBin = new CodexBinaryInfo { found = false };
+                claudeBin = new CodexBinaryInfo { found = false };
+                return;
             }
 
             CodexBinaryInfo cBin = null;
@@ -219,6 +243,14 @@ namespace CodexUsage
             cursorBin = curBin;
             agBin = aBin;
             claudeBin = clBin;
+        }
+
+        public Task<DashboardState> WarmBinaryCacheAsync()
+        {
+            return Task.Run(delegate
+            {
+                return EmitState();
+            });
         }
 
         private string SyncNewerActiveTokenBackToVault()
@@ -347,7 +379,107 @@ namespace CodexUsage
             return true;
         }
 
-        public DashboardState GetDashboardState()
+        private static string GetDirectoryStamp(string dirPath, string pattern)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dirPath) || !Directory.Exists(dirPath)) return "missing";
+                var files = Directory.GetFiles(dirPath, pattern);
+                return Directory.GetLastWriteTimeUtc(dirPath).Ticks.ToString() + ":" + files.Length.ToString();
+            }
+            catch
+            {
+                return "err";
+            }
+        }
+
+        private List<BackupInfo> GetCachedCodexBackups()
+        {
+            string stamp = GetDirectoryStamp(_backupDir, "auth-backup-*.json");
+            lock (_backupCacheLock)
+            {
+                if (_cachedCodexBackups != null && string.Equals(_codexBackupsStamp, stamp, StringComparison.Ordinal))
+                    return new List<BackupInfo>(_cachedCodexBackups);
+            }
+            var fresh = ActiveAuth.ListAuthBackups(_backupDir);
+            foreach (var b in fresh) b.provider = Providers.Codex;
+            lock (_backupCacheLock)
+            {
+                _codexBackupsStamp = stamp;
+                _cachedCodexBackups = fresh;
+                return new List<BackupInfo>(fresh);
+            }
+        }
+
+        private List<BackupInfo> GetCachedGrokBackups()
+        {
+            string stamp = GetDirectoryStamp(_grokBackupDir, "grok-auth-backup-*.json");
+            lock (_backupCacheLock)
+            {
+                if (_cachedGrokBackups != null && string.Equals(_grokBackupsStamp, stamp, StringComparison.Ordinal))
+                    return new List<BackupInfo>(_cachedGrokBackups);
+            }
+            var fresh = GrokBridge.ListGrokBackups(_grokBackupDir);
+            lock (_backupCacheLock)
+            {
+                _grokBackupsStamp = stamp;
+                _cachedGrokBackups = fresh;
+                return new List<BackupInfo>(fresh);
+            }
+        }
+
+        private static AppSettings CloneSettings(AppSettings s)
+        {
+            if (s == null) return new AppSettings();
+            return new AppSettings
+            {
+                theme = s.theme,
+                viewMode = s.viewMode,
+                sortMode = s.sortMode,
+                percentDisplay = s.percentDisplay,
+                activeProvider = s.activeProvider,
+                customCodexPath = s.customCodexPath,
+                customGrokPath = s.customGrokPath,
+                customCursorPath = s.customCursorPath,
+                customAntigravityPath = s.customAntigravityPath,
+                customClaudePath = s.customClaudePath,
+                hideEmails = s.hideEmails,
+                autoRefreshMins = s.autoRefreshMins,
+                windowWidth = s.windowWidth,
+                windowHeight = s.windowHeight,
+                windowMaximized = s.windowMaximized
+            };
+        }
+
+        private static AccountRecord CloneAccountShallow(AccountRecord a)
+        {
+            if (a == null) return null;
+            return new AccountRecord
+            {
+                id = a.id,
+                provider = a.provider,
+                label = a.label,
+                color = a.color,
+                note = a.note,
+                order = a.order,
+                email = a.email,
+                displayName = a.displayName,
+                chatgptAccountId = a.chatgptAccountId,
+                providerAccountId = a.providerAccountId,
+                userSub = a.userSub,
+                planType = a.planType,
+                subscriptionActiveUntil = a.subscriptionActiveUntil,
+                cursorProfileDir = a.cursorProfileDir,
+                addedAt = a.addedAt,
+                lastSyncedAt = a.lastSyncedAt,
+                lastAuthRefresh = a.lastAuthRefresh,
+                snapshot = a.snapshot,
+                status = a.status,
+                errorMessage = a.errorMessage
+            };
+        }
+
+        public DashboardState GetDashboardState(bool skipBinaryScan = false)
         {
             Load();
             _lastAuthFilesStamp = GetAuthFilesStamp();
@@ -358,10 +490,10 @@ namespace CodexUsage
             AppSettings settingsSnapshot;
             lock (_stateLock)
             {
-                string clonedJson = JsonUtil.Serialize(_state);
-                var cloned = JsonUtil.Deserialize<PersistedAppState>(clonedJson);
-                accountsSnapshot = cloned.accounts;
-                settingsSnapshot = cloned.settings;
+                accountsSnapshot = new List<AccountRecord>(_state.accounts.Count);
+                for (int i = 0; i < _state.accounts.Count; i++)
+                    accountsSnapshot.Add(CloneAccountShallow(_state.accounts[i]));
+                settingsSnapshot = CloneSettings(_state.settings);
             }
 
             var codexAccounts = Scoring.FilterByProvider(accountsSnapshot, Providers.Codex);
@@ -371,12 +503,13 @@ namespace CodexUsage
             var activeGrok = GrokBridge.ReadActiveGrokAuth(_grokAuthPath, grokAccounts);
 
             CodexBinaryInfo codexBinary, grokBinary, cursorBinary, agBinary, claudeBinary;
-            EnsureBinaryCache(settingsSnapshot, out codexBinary, out grokBinary, out cursorBinary, out agBinary, out claudeBinary);
+            EnsureBinaryCache(settingsSnapshot, skipBinaryScan, out codexBinary, out grokBinary, out cursorBinary, out agBinary, out claudeBinary);
 
-            bool encAvail = _vault.IsAvailable();
-            var codexBackups = ActiveAuth.ListAuthBackups(_backupDir);
-            foreach (var b in codexBackups) b.provider = Providers.Codex;
-            var grokBackups = GrokBridge.ListGrokBackups(_grokBackupDir);
+            if (!_cachedEncryptionAvailable.HasValue || !_cachedEncryptionAvailable.Value)
+                _cachedEncryptionAvailable = _vault.IsAvailable();
+            bool encAvail = _cachedEncryptionAvailable.Value;
+            var codexBackups = GetCachedCodexBackups();
+            var grokBackups = GetCachedGrokBackups();
 
             return new DashboardState
             {
@@ -395,9 +528,9 @@ namespace CodexUsage
             };
         }
 
-        private DashboardState EmitState()
+        private DashboardState EmitState(bool skipBinaryScan = false)
         {
-            var snap = GetDashboardState();
+            var snap = GetDashboardState(skipBinaryScan);
             var handler = StateChanged;
             if (handler != null)
             {
@@ -1879,13 +2012,14 @@ namespace CodexUsage
 
         private static string MakeBinaryPathsKey(AppSettings s)
         {
-            if (s == null) return "|||";
+            if (s == null) return "||||";
             return string.Join("|", new[]
             {
                 s.customCodexPath ?? "",
                 s.customGrokPath ?? "",
                 s.customCursorPath ?? "",
-                s.customAntigravityPath ?? ""
+                s.customAntigravityPath ?? "",
+                s.customClaudePath ?? ""
             });
         }
 
@@ -1911,8 +2045,13 @@ namespace CodexUsage
                 SaveLocked();
             }
             if (pathsChanged)
+            {
                 InvalidateBinaryCache();
-            return EmitState();
+                var snap = EmitState(true);
+                WarmBinaryCacheAsync();
+                return snap;
+            }
+            return EmitState(true);
         }
 
         public void GetSavedWindowBounds(out double? width, out double? height, out bool maximized)
@@ -1929,7 +2068,7 @@ namespace CodexUsage
         public void SaveWindowBounds(double width, double height, bool maximized)
         {
             Load();
-            if (double.IsNaN(width) || double.IsInfinity(width) || width < 600) return;
+            if (double.IsNaN(width) || double.IsInfinity(width) || width < 480) return;
             if (double.IsNaN(height) || double.IsInfinity(height) || height < 400) return;
             lock (_stateLock)
             {

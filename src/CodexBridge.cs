@@ -451,11 +451,56 @@ namespace CodexUsage
             _codexHomeDir = codexHomeDir;
         }
 
+        public static string BuildAppServerArgs(string prefixArgs, bool legacyStdioFlag = false)
+        {
+            string appCmd = legacyStdioFlag ? "app-server --stdio" : "app-server";
+            return string.IsNullOrEmpty(prefixArgs) ? appCmd : (prefixArgs + " " + appCmd);
+        }
+
         public async Task StartAsync()
         {
-            string args = string.IsNullOrEmpty(_binary.PrefixArgs)
-                ? "app-server --stdio"
-                : (_binary.PrefixArgs + " app-server --stdio");
+            try
+            {
+                await StartCoreAsync(false).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (!ShouldRetryWithLegacyStdioFlag(ex))
+                    throw;
+            }
+            ResetProcessForRetry();
+            await StartCoreAsync(true).ConfigureAwait(false);
+        }
+
+        private static bool ShouldRetryWithLegacyStdioFlag(Exception ex)
+        {
+            if (ex == null || string.IsNullOrEmpty(ex.Message)) return false;
+            string low = ex.Message.ToLowerInvariant();
+            if (low.Contains("unexpected argument '--stdio'")) return false;
+            return low.Contains("--stdio") || low.Contains("subcommand") || low.Contains("required argument");
+        }
+
+        private void ResetProcessForRetry()
+        {
+            _closed = false;
+            lock (_stderrTail) { _stderrTail.Clear(); }
+            FailAllPending(new ObjectDisposedException("CodexJsonRpcClient"));
+            var writer = _stdinWriter;
+            _stdinWriter = null;
+            if (writer != null) { try { writer.Close(); } catch { } }
+            var proc = _proc;
+            _proc = null;
+            if (proc != null)
+            {
+                try { if (!proc.HasExited) proc.Kill(); } catch { }
+                try { proc.Dispose(); } catch { }
+            }
+        }
+
+        private async Task StartCoreAsync(bool legacyStdioFlag)
+        {
+            string args = BuildAppServerArgs(_binary.PrefixArgs, legacyStdioFlag);
 
             var psi = new ProcessStartInfo(_binary.Command, args)
             {

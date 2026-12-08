@@ -119,7 +119,7 @@ namespace CodexUsage
 
     public static class AppRelease
     {
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
         public const string GitHubOwner = "makanafendi";
         public const string GitHubRepo = "quota-desk";
     }
