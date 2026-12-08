@@ -134,15 +134,20 @@ namespace CodexUsage
         private readonly AccountRecord _reauthAccount;
         private readonly ActiveCodexStatus _activeCodex;
         private readonly ActiveGrokStatus _activeGrok;
+        private readonly ActiveClaudeStatus _activeClaude;
         private CodexBinaryInfo _antigravityBinary;
         private readonly string _customAntigravityPath;
         private readonly bool _hideEmails;
+        private readonly bool _hasExistingAntigravity;
+        private readonly Action _onOpenAgManual;
         private readonly Action<string, bool> _onNotify;
 
         private string _tab;
         private string _selectedColor = "emerald";
         private TextBox _labelBox;
         private TextBox _noteBox;
+        private TextBox _agEmailBox;
+        private CheckBox _agCreateNewCheck;
         private StackPanel _contentHost;
         private Panel _colorSwatchHost;
         private Border _errorBox;
@@ -164,10 +169,13 @@ namespace CodexUsage
             AccountRecord reauthAccount,
             ActiveCodexStatus activeCodex,
             ActiveGrokStatus activeGrok,
+            ActiveClaudeStatus activeClaude,
             CodexBinaryInfo antigravityBinary,
             string customAntigravityPath,
             bool hideEmails,
+            bool hasExistingAntigravity,
             string defaultColor,
+            Action onOpenAgManual,
             Action<string, bool> onNotify)
         {
             _service = service;
@@ -176,15 +184,18 @@ namespace CodexUsage
             _reauthAccount = reauthAccount;
             _activeCodex = activeCodex;
             _activeGrok = activeGrok;
+            _activeClaude = activeClaude;
             _antigravityBinary = antigravityBinary;
             _customAntigravityPath = customAntigravityPath;
             _hideEmails = hideEmails;
+            _hasExistingAntigravity = hasExistingAntigravity;
+            _onOpenAgManual = onOpenAgManual;
             _onNotify = onNotify;
 
             if (_provider == Providers.Antigravity)
                 _tab = "ag_live";
             else if (_provider == Providers.Claude)
-                _tab = "claude_sync";
+                _tab = "oauth";
             else if (_provider == Providers.Grok)
                 _tab = "device";
             else
@@ -395,13 +406,17 @@ namespace CodexUsage
 
             if (_provider == Providers.Claude)
             {
-                keys = new[] { "claude_sync" };
-                labels = new[] { "This PC" };
+                keys = _reauthAccount != null
+                    ? new[] { "oauth" }
+                    : new[] { "oauth", "import_active", "import_file" };
+                labels = _reauthAccount != null
+                    ? new[] { "Sign in" }
+                    : new[] { "Sign in", "This PC", "From file" };
             }
             else if (isAg)
             {
-                keys = new[] { "ag_live" };
-                labels = new[] { "Live sync" };
+                keys = new[] { "ag_live", "ag_manual" };
+                labels = new[] { "Live sync", "Paste / Manual" };
             }
             else if (isGrok)
             {
@@ -450,18 +465,31 @@ namespace CodexUsage
 
             bool isGrok = _provider == Providers.Grok;
             bool isAg = _provider == Providers.Antigravity;
-            string cliDisplay = isGrok ? "Grok / Cursor (X Subscription)" : "Codex ChatGPT";
+            bool isClaude = _provider == Providers.Claude;
+            string cliDisplay = isGrok ? "Grok / Cursor (X Subscription)" : (isClaude ? "Claude Code" : "Codex ChatGPT");
 
-            if ((isAg || _tab == "oauth" || _tab == "device") && _activeSession == null)
+            if (((isAg && _tab == "ag_live") || _tab == "oauth" || _tab == "device") && _activeSession == null)
             {
                 string prevLabel = _labelBox != null ? _labelBox.Text : (_reauthAccount != null ? _reauthAccount.label : "");
                 string prevNote = _noteBox != null ? _noteBox.Text : (_reauthAccount != null ? _reauthAccount.note : "");
+                string prevEmail = _agEmailBox != null ? _agEmailBox.Text : "";
+                bool prevCreateNew = _agCreateNewCheck != null
+                    ? (_agCreateNewCheck.IsChecked == true)
+                    : _hasExistingAntigravity;
 
                 var formStack = new StackPanel { Margin = new Thickness(0, 0, 0, 14) };
                 formStack.Children.Add(UiControls.MakeText("Nickname (optional)", 12, _palette.TextSecondary, FontWeights.Medium));
                 _labelBox = UiControls.MakeTextBox(prevLabel, _palette);
                 _labelBox.Margin = new Thickness(0, 5, 0, 12);
                 formStack.Children.Add(_labelBox);
+
+                if (isAg && _tab == "ag_live")
+                {
+                    formStack.Children.Add(UiControls.MakeText("Google Email (optional, helps tell multiple accounts apart)", 12, _palette.TextSecondary, FontWeights.Medium));
+                    _agEmailBox = UiControls.MakeTextBox(prevEmail, _palette);
+                    _agEmailBox.Margin = new Thickness(0, 5, 0, 12);
+                    formStack.Children.Add(_agEmailBox);
+                }
 
                 formStack.Children.Add(UiControls.MakeText("Color Badge", 12, _palette.TextSecondary, FontWeights.Medium));
                 _colorSwatchHost = new WrapPanel { Margin = new Thickness(0, 7, 0, 12) };
@@ -470,8 +498,20 @@ namespace CodexUsage
 
                 formStack.Children.Add(UiControls.MakeText("Note (optional)", 12, _palette.TextSecondary, FontWeights.Medium));
                 _noteBox = UiControls.MakeTextBox(prevNote, _palette);
-                _noteBox.Margin = new Thickness(0, 5, 0, 0);
+                _noteBox.Margin = new Thickness(0, 5, 0, isAg ? 10 : 0);
                 formStack.Children.Add(_noteBox);
+
+                if (isAg && _tab == "ag_live")
+                {
+                    _agCreateNewCheck = new CheckBox
+                    {
+                        IsChecked = prevCreateNew,
+                        Foreground = _palette.TextSecondary,
+                        FontSize = 12,
+                        Content = UiControls.MakeText("Save as a new account (keep existing saved Antigravity accounts)", 12, _palette.TextSecondary)
+                    };
+                    formStack.Children.Add(_agCreateNewCheck);
+                }
                 _contentHost.Children.Add(formStack);
             }
 
@@ -487,36 +527,64 @@ namespace CodexUsage
 
             if (_tab == "oauth")
             {
-                if (_activeSession != null && !string.IsNullOrEmpty(_activeSession.authUrl))
+                if (_activeSession != null)
                 {
                     inner.Children.Add(UiControls.MakeText("Waiting for sign-in to complete…", 13.5, _palette.TextPrimary, FontWeights.SemiBold));
-                    var tip = UiControls.MakeText(
-                        "Open this link in the browser where that account is signed in.",
+                    if (!string.IsNullOrEmpty(_activeSession.authUrl))
+                    {
+                        var tip = UiControls.MakeText(
+                            "Open this link in the browser where that account is signed in.",
+                            12.5, _palette.TextSecondary);
+                        tip.TextWrapping = TextWrapping.Wrap;
+                        tip.Margin = new Thickness(0, 8, 0, 10);
+                        inner.Children.Add(tip);
+
+                        var urlBox = UiControls.MakeTextBox(_activeSession.authUrl, _palette, true, true);
+                        urlBox.Margin = new Thickness(0, 0, 0, 12);
+                        inner.Children.Add(urlBox);
+
+                        var row = new WrapPanel { Orientation = Orientation.Horizontal };
+                        Button copyBtn = null;
+                        copyBtn = UiControls.MakeButton("Copy Sign-In Link", _palette, ButtonVariant.Primary, delegate
+                        {
+                            if (DialogHelpers.TryCopyToClipboard(_activeSession.authUrl))
+                                copyBtn.Content = "Copied!";
+                            else
+                                ShowError("Windows clipboard is busy. Please copy the link manually.");
+                        });
+                        copyBtn.Margin = new Thickness(0, 0, 8, 0);
+                        row.Children.Add(copyBtn);
+                        row.Children.Add(UiControls.MakeButton("Open in Default Browser", _palette, ButtonVariant.Default, delegate
+                        {
+                            DialogHelpers.OpenExternalUrl(_activeSession.authUrl);
+                        }));
+                        inner.Children.Add(row);
+                    }
+                    else
+                    {
+                        var tip = UiControls.MakeText(
+                            "Complete the sign-in window that opened in your browser. Quota Desk will save this account automatically once done.",
+                            12.5, _palette.TextSecondary);
+                        tip.TextWrapping = TextWrapping.Wrap;
+                        tip.Margin = new Thickness(0, 8, 0, 0);
+                        inner.Children.Add(tip);
+                    }
+                }
+                else if (isClaude)
+                {
+                    var desc = UiControls.MakeText(
+                        "Starts an isolated Claude Code browser sign-in for one Anthropic account without overwriting your active ~/.claude login.",
                         12.5, _palette.TextSecondary);
-                    tip.TextWrapping = TextWrapping.Wrap;
-                    tip.Margin = new Thickness(0, 8, 0, 10);
-                    inner.Children.Add(tip);
+                    desc.TextWrapping = TextWrapping.Wrap;
+                    desc.Margin = new Thickness(0, 0, 0, 12);
+                    inner.Children.Add(desc);
 
-                    var urlBox = UiControls.MakeTextBox(_activeSession.authUrl, _palette, true, true);
-                    urlBox.Margin = new Thickness(0, 0, 0, 12);
-                    inner.Children.Add(urlBox);
-
-                    var row = new WrapPanel { Orientation = Orientation.Horizontal };
-                    Button copyBtn = null;
-                    copyBtn = UiControls.MakeButton("Copy Sign-In Link", _palette, ButtonVariant.Primary, delegate
-                    {
-                        if (DialogHelpers.TryCopyToClipboard(_activeSession.authUrl))
-                            copyBtn.Content = "Copied!";
-                        else
-                            ShowError("Windows clipboard is busy. Please copy the link manually.");
-                    });
-                    copyBtn.Margin = new Thickness(0, 0, 8, 0);
-                    row.Children.Add(copyBtn);
-                    row.Children.Add(UiControls.MakeButton("Open in Default Browser", _palette, ButtonVariant.Default, delegate
-                    {
-                        DialogHelpers.OpenExternalUrl(_activeSession.authUrl);
-                    }));
-                    inner.Children.Add(row);
+                    var startBtn = UiControls.MakeButton(
+                        _busy ? "Launching sign-in…" : "Sign in with Claude",
+                        _palette, ButtonVariant.Primary, async delegate { await StartAuthFlowAsync("claudeOAuth"); });
+                    startBtn.IsEnabled = !_busy;
+                    startBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                    inner.Children.Add(startBtn);
                 }
                 else
                 {
@@ -608,7 +676,51 @@ namespace CodexUsage
             }
             else if (_tab == "import_active")
             {
-                if (isGrok)
+                if (isClaude)
+                {
+                    if (_activeClaude != null && _activeClaude.exists)
+                    {
+                        inner.Children.Add(UiControls.MakeText("Claude login found on this PC", 13.5, _palette.TextPrimary, FontWeights.SemiBold));
+                        string emailShown = _hideEmails ? Scoring.MaskEmail(_activeClaude.email) : (_activeClaude.email ?? "Signed-in Claude account");
+                        var info = UiControls.MakeText(
+                            string.Format("Account: {0}  ·  Plan: {1}", emailShown, Scoring.FormatPlanLabel(_activeClaude.planType, Providers.Claude)),
+                            12.5, _palette.TextSecondary);
+                        info.Margin = new Thickness(0, 6, 0, 12);
+                        inner.Children.Add(info);
+
+                        var btn = UiControls.MakeButton(_busy ? "Adding…" : "Use this login", _palette, ButtonVariant.Primary, async delegate
+                        {
+                            _busy = true;
+                            ShowError(null);
+                            RenderTabContent();
+                            try
+                            {
+                                var res = await _service.ImportActiveClaudeAsync();
+                                _onNotify(res.wasUpdated
+                                    ? ("Refreshed " + res.account.label + " from ~/.claude.")
+                                    : ("Imported " + res.account.label + " from ~/.claude!"), false);
+                                if (!_closed) ClosePage();
+                            }
+                            catch (Exception ex)
+                            {
+                                _busy = false;
+                                if (_closed) { _onNotify(ex.Message, true); return; }
+                                ShowError(ex.Message);
+                                RenderTabContent();
+                            }
+                        });
+                        btn.IsEnabled = !_busy;
+                        btn.HorizontalAlignment = HorizontalAlignment.Left;
+                        inner.Children.Add(btn);
+                    }
+                    else
+                    {
+                        var empty = UiControls.MakeText("No Claude login was found at ~/.claude/.credentials.json. Use Sign in or From file.", 12.5, _palette.TextSecondary);
+                        empty.TextWrapping = TextWrapping.Wrap;
+                        inner.Children.Add(empty);
+                    }
+                }
+                else if (isGrok)
                 {
                     if (_activeGrok != null && _activeGrok.exists)
                     {
@@ -699,9 +811,10 @@ namespace CodexUsage
             }
             else if (_tab == "import_file")
             {
-                string kindName = isGrok ? "Grok" : "Codex";
+                string kindName = isGrok ? "Grok" : (isClaude ? "Claude" : "Codex");
+                string filePrompt = isClaude ? "Choose this account's .credentials.json file." : "Choose this account's auth.json file.";
                 var desc = UiControls.MakeText(
-                    "Choose this account's auth.json file.",
+                    filePrompt,
                     12.5, _palette.TextSecondary);
                 desc.TextWrapping = TextWrapping.Wrap;
                 desc.Margin = new Thickness(0, 0, 0, 12);
@@ -711,8 +824,8 @@ namespace CodexUsage
                 {
                     var dlg = new OpenFileDialog
                     {
-                        Title = "Import " + kindName + " auth.json",
-                        Filter = kindName + " Auth JSON (*.json)|*.json|All Files (*.*)|*.*"
+                        Title = "Import " + kindName + (isClaude ? " .credentials.json" : " auth.json"),
+                        Filter = kindName + " JSON (*.json)|*.json|All Files (*.*)|*.*"
                     };
                     if (dlg.ShowDialog(OwnerWindow) != true) return;
                     _busy = true;
@@ -722,10 +835,12 @@ namespace CodexUsage
                     {
                         var res = isGrok
                             ? await _service.ImportGrokAuthFileAsync(dlg.FileName)
-                            : await _service.ImportAuthFileAsync(dlg.FileName);
+                            : (isClaude
+                                ? await _service.ImportClaudeCredentialsFileAsync(dlg.FileName)
+                                : await _service.ImportAuthFileAsync(dlg.FileName));
                         _onNotify(res.wasUpdated
-                            ? ("Updated " + res.account.label + " from auth.json.")
-                            : ("Imported " + res.account.label + " from auth.json!"), false);
+                            ? ("Updated " + res.account.label + " from credentials.")
+                            : ("Imported " + res.account.label + "!"), false);
                         if (!_closed) ClosePage();
                     }
                     catch (Exception ex)
@@ -740,38 +855,23 @@ namespace CodexUsage
                 btn.HorizontalAlignment = HorizontalAlignment.Left;
                 inner.Children.Add(btn);
             }
-            else if (_tab == "claude_sync")
+            else if (_tab == "ag_manual")
             {
                 var desc = UiControls.MakeText(
-                    "Reads the 5-hour and weekly quota for the Claude account signed in on this PC.",
+                    "Paste Antigravity /usage output or type Gemini & Partner model percentages manually to add an extra account alongside your others.",
                     12.5, _palette.TextSecondary);
                 desc.TextWrapping = TextWrapping.Wrap;
                 desc.Margin = new Thickness(0, 0, 0, 12);
                 inner.Children.Add(desc);
 
-                var btn = UiControls.MakeButton(_busy ? "Syncing…" : "Sync Claude", _palette, ButtonVariant.Primary, async delegate
+                var openManBtn = UiControls.MakeButton("Open Paste /usage & Manual Editor", _palette, ButtonVariant.Primary, delegate
                 {
-                    _busy = true;
-                    ShowError(null);
-                    RenderTabContent();
-                    try
-                    {
-                        var res = await _service.SyncActiveClaudeAsync();
-                        string plan = Scoring.FormatPlanLabel(res.account.planType, Providers.Claude);
-                        _onNotify((res.wasUpdated ? "Updated " : "Added ") + res.account.label + " (" + plan + ").", false);
-                        if (!_closed) ClosePage();
-                    }
-                    catch (Exception ex)
-                    {
-                        _busy = false;
-                        if (_closed) { _onNotify(ex.Message, true); return; }
-                        ShowError(ex.Message);
-                        RenderTabContent();
-                    }
+                    var openCb = _onOpenAgManual;
+                    ClosePage();
+                    if (openCb != null) openCb();
                 });
-                btn.IsEnabled = !_busy;
-                btn.HorizontalAlignment = HorizontalAlignment.Left;
-                inner.Children.Add(btn);
+                openManBtn.HorizontalAlignment = HorizontalAlignment.Left;
+                inner.Children.Add(openManBtn);
             }
             else if (_tab == "ag_live")
             {
@@ -779,7 +879,7 @@ namespace CodexUsage
                 if (agFound)
                 {
                     var desc = UiControls.MakeText(
-                        "Reads the quota for the Google account currently signed in to Antigravity.",
+                        "Reads quota from the Google account currently signed into Antigravity. To track multiple Antigravity accounts, switch Google accounts in Antigravity and sync each one here with its own nickname.",
                         12.5, _palette.TextSecondary);
                     desc.TextWrapping = TextWrapping.Wrap;
                     desc.Margin = new Thickness(0, 0, 0, 12);
@@ -793,14 +893,16 @@ namespace CodexUsage
                             _busy = true;
                             ShowError(null);
                             string lbl = _labelBox != null ? _labelBox.Text : null;
+                            string email = _agEmailBox != null ? _agEmailBox.Text : null;
                             string note = _noteBox != null ? _noteBox.Text : null;
+                            bool createNew = _agCreateNewCheck != null && _agCreateNewCheck.IsChecked == true;
                             RenderTabContent();
                             try
                             {
-                                var res = await _service.SyncActiveAntigravityAsync(lbl, _selectedColor, note);
+                                var res = await _service.SyncActiveAntigravityAsync(lbl, _selectedColor, note, email, createNew);
                                 _onNotify(res.wasUpdated
                                     ? ("Synced live Antigravity quota for " + res.account.label + ".")
-                                    : ("Connected " + res.account.label + " via Antigravity CLI!"), false);
+                                    : ("Added " + res.account.label + " via Antigravity CLI!"), false);
                                 if (!_closed) ClosePage();
                             }
                             catch (Exception ex)
@@ -1633,21 +1735,6 @@ namespace CodexUsage
                 });
                 buttonBar = DialogHelpers.MakeRightButtonBar(refreshBtn, closeBtn, saveBtn, openAg, updBtn);
             }
-            else if (_provider == Providers.Claude)
-            {
-                var closeBtn = UiControls.MakeButton("Close", _palette, ButtonVariant.Default, delegate { ClosePage(); });
-                var refreshBtn = UiControls.MakeButton("Refresh Live", _palette, ButtonVariant.Primary, delegate
-                {
-                    string accId = _account.id;
-                    var ignored = System.Threading.Tasks.Task.Run(async delegate
-                    {
-                        try { await _service.RefreshAccountAsync(accId).ConfigureAwait(false); } catch { }
-                    });
-                    GC.KeepAlive(ignored);
-                    ClosePage();
-                });
-                buttonBar = DialogHelpers.MakeRightButtonBar(refreshBtn, closeBtn, saveBtn);
-            }
             else
             {
                 var refBtn = UiControls.MakeButton("Refresh", _palette, ButtonVariant.Default, delegate
@@ -1672,8 +1759,12 @@ namespace CodexUsage
                 }
                 else
                 {
-                    string authPath = _provider == Providers.Grok ? "~/.grok/auth.json" : "~/.codex/auth.json";
-                    string provWord = _provider == Providers.Grok ? "Grok CLI" : "Codex";
+                    string authPath = _provider == Providers.Grok
+                        ? "~/.grok/auth.json"
+                        : (_provider == Providers.Claude ? "~/.claude/.credentials.json" : "~/.codex/auth.json");
+                    string provWord = _provider == Providers.Grok
+                        ? "Grok CLI"
+                        : (_provider == Providers.Claude ? "Claude" : "Codex");
                     Button swBtn = null;
                     swBtn = UiControls.MakeButton("Set Active", _palette, ButtonVariant.Primary, async delegate
                     {

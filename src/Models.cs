@@ -119,7 +119,7 @@ namespace CodexUsage
 
     public static class AppRelease
     {
-        public const string Version = "1.1.0";
+        public const string Version = "1.2.0";
         public const string GitHubOwner = "makanafendi";
         public const string GitHubRepo = "quota-desk";
     }
@@ -253,6 +253,15 @@ namespace CodexUsage
         public string lastRefresh { get; set; }
     }
 
+    public sealed class ActiveClaudeStatus
+    {
+        public bool exists { get; set; }
+        public string matchedAccountId { get; set; }
+        public string email { get; set; }
+        public string planType { get; set; }
+        public string tokenFingerprint { get; set; }
+    }
+
     public sealed class CodexBinaryInfo
     {
         public bool found { get; set; }
@@ -277,6 +286,7 @@ namespace CodexUsage
         public AppSettings settings { get; set; }
         public ActiveCodexStatus activeCodex { get; set; }
         public ActiveGrokStatus activeGrok { get; set; }
+        public ActiveClaudeStatus activeClaude { get; set; }
         public CodexBinaryInfo codexBinary { get; set; }
         public CodexBinaryInfo grokBinary { get; set; }
         public CodexBinaryInfo cursorBinary { get; set; }
@@ -319,6 +329,7 @@ namespace CodexUsage
     {
         public ActiveCodexStatus activeCodex { get; set; }
         public ActiveGrokStatus activeGrok { get; set; }
+        public ActiveClaudeStatus activeClaude { get; set; }
         public BackupInfo backupCreated { get; set; }
         public string syncedPreviousAccountId { get; set; }
     }

@@ -15,8 +15,8 @@ using System.Windows.Media;
 [assembly: AssemblyTitle("Quota Desk")]
 [assembly: AssemblyDescription("Quota Desk")]
 [assembly: AssemblyProduct("Quota Desk")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace CodexUsage
 {
@@ -224,7 +224,8 @@ namespace CodexUsage
                 var vault = new NativeDpapiVault(vaultPath);
                 string codexAuthPath = string.IsNullOrEmpty(overrideDir) ? null : Path.Combine(overrideDir, "codex-auth.json");
                 string grokAuthPath = string.IsNullOrEmpty(overrideDir) ? null : Path.Combine(overrideDir, "grok-auth.json");
-                var service = new AccountService(statePath, vault, backupDir, codexAuthPath, null, grokAuthPath);
+                string claudeCredPath = string.IsNullOrEmpty(overrideDir) ? null : Path.Combine(overrideDir, "claude-credentials.json");
+                var service = new AccountService(statePath, vault, backupDir, codexAuthPath, null, grokAuthPath, null, claudeCredPath);
                 service.Load();
 
                 var app = new Application();

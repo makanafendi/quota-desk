@@ -6,7 +6,10 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace CodexUsage
@@ -18,6 +21,26 @@ namespace CodexUsage
         public AccountUsageSnapshot Snapshot { get; set; }
     }
 
+    public sealed class ClaudeAuthMetadata
+    {
+        public bool HasTokens { get; set; }
+        public string Email { get; set; }
+        public string PlanType { get; set; }
+        public string TokenFingerprint { get; set; }
+        public long? ExpiresAtMs { get; set; }
+    }
+
+    public sealed class ClaudeLoginHandle
+    {
+        public string LoginId;
+        public string AuthUrl;
+        public string VerificationUrl;
+        public string UserCode;
+        public Task<LoginCompletionOutcome> Completion;
+        public Func<Task> CancelAsync;
+        public Action Close;
+    }
+
     public static class ClaudeBridge
     {
         public const string UsageUrl = "https://api.anthropic.com/api/oauth/usage";
@@ -26,6 +49,7 @@ namespace CodexUsage
         public const string OauthBeta = "oauth-2025-04-20";
         public const string DownloadUrl = "https://claude.ai/download";
 
+        private static readonly Regex UrlRegex = new Regex(@"https://[^\s""'<>]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly HttpClient Http = CreateClient();
 
         private sealed class OauthTokens
@@ -33,6 +57,8 @@ namespace CodexUsage
             public string AccessToken;
             public string RefreshToken;
             public long? ExpiresAtMs;
+            public string Email;
+            public string PlanType;
         }
 
         private static HttpClient CreateClient()
@@ -43,9 +69,11 @@ namespace CodexUsage
             return client;
         }
 
-        public static string GetCredentialsPath()
+        public static string GetCredentialsPath(string configDirOverride = null)
         {
-            string home = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+            string home = !string.IsNullOrWhiteSpace(configDirOverride)
+                ? configDirOverride.Trim()
+                : Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
             if (string.IsNullOrWhiteSpace(home))
             {
                 home = Path.Combine(
@@ -118,7 +146,7 @@ namespace CodexUsage
             string version = "Claude";
             try
             {
-                string output = RunCapture(exe, "--version", 8000);
+                string output = RunCapture(exe, "--version", 8000, null);
                 if (!string.IsNullOrWhiteSpace(output)) version = output.Trim();
             }
             catch { }
@@ -129,6 +157,79 @@ namespace CodexUsage
                 path = exe,
                 version = version
             };
+        }
+
+        public static string ComputeTokenFingerprint(string refreshToken, string accessToken)
+        {
+            string seed = !string.IsNullOrEmpty(refreshToken) ? ("rt:" + refreshToken) : (!string.IsNullOrEmpty(accessToken) ? ("at:" + accessToken) : null);
+            if (string.IsNullOrEmpty(seed)) return null;
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(seed));
+                var sb = new StringBuilder(32);
+                for (int i = 0; i < 16 && i < hash.Length; i++)
+                    sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        public static ClaudeAuthMetadata ParseCredentialsMetadata(string credJsonText)
+        {
+            var meta = new ClaudeAuthMetadata { PlanType = "unknown" };
+            if (string.IsNullOrWhiteSpace(credJsonText)) return meta;
+            var tokens = ReadTokensFromText(credJsonText);
+            meta.HasTokens = !string.IsNullOrEmpty(tokens.AccessToken) || !string.IsNullOrEmpty(tokens.RefreshToken);
+            meta.Email = tokens.Email;
+            meta.PlanType = !string.IsNullOrEmpty(tokens.PlanType) ? NormalizePlan(tokens.PlanType) : "unknown";
+            meta.ExpiresAtMs = tokens.ExpiresAtMs;
+            meta.TokenFingerprint = ComputeTokenFingerprint(tokens.RefreshToken, tokens.AccessToken);
+            return meta;
+        }
+
+        public static ActiveClaudeStatus ReadActiveClaudeAuth(string credPath, IEnumerable<AccountRecord> accounts)
+        {
+            var st = new ActiveClaudeStatus { exists = false };
+            if (string.IsNullOrEmpty(credPath) || !File.Exists(credPath)) return st;
+
+            try
+            {
+                string raw = File.ReadAllText(credPath, Encoding.UTF8);
+                var meta = ParseCredentialsMetadata(raw);
+                if (!meta.HasTokens) return st;
+
+                st.exists = true;
+                st.email = meta.Email;
+                st.planType = meta.PlanType;
+                st.tokenFingerprint = meta.TokenFingerprint;
+
+                if (accounts != null)
+                {
+                    foreach (var acc in accounts)
+                    {
+                        if (acc == null || Providers.Normalize(acc.provider) != Providers.Claude) continue;
+                        if (!string.IsNullOrEmpty(meta.TokenFingerprint) &&
+                            !string.IsNullOrEmpty(acc.providerAccountId) &&
+                            string.Equals(acc.providerAccountId, meta.TokenFingerprint, StringComparison.OrdinalIgnoreCase))
+                        {
+                            st.matchedAccountId = acc.id;
+                            if (string.IsNullOrEmpty(st.email)) st.email = acc.email;
+                            if (string.IsNullOrEmpty(st.planType) || st.planType == "unknown") st.planType = acc.planType;
+                            break;
+                        }
+                        if (!string.IsNullOrEmpty(meta.Email) &&
+                            !string.IsNullOrEmpty(acc.email) &&
+                            string.Equals(acc.email, meta.Email, StringComparison.OrdinalIgnoreCase))
+                        {
+                            st.matchedAccountId = acc.id;
+                            if (string.IsNullOrEmpty(st.planType) || st.planType == "unknown") st.planType = acc.planType;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return st;
         }
 
         public static AccountUsageSnapshot ParseUsageJson(string json, long nowMs)
@@ -157,6 +258,70 @@ namespace CodexUsage
             return snap;
         }
 
+        public static async Task<Tuple<ClaudeLiveResult, string>> FetchLiveForCredentialsJsonAsync(
+            string credJsonText,
+            string customPath,
+            string knownEmail = null,
+            string knownPlan = null,
+            string identityConfigDir = null)
+        {
+            if (string.IsNullOrWhiteSpace(credJsonText))
+                throw new InvalidOperationException("No Claude credentials are stored for this account. Re-authenticate first.");
+
+            var tokens = ReadTokensFromText(credJsonText);
+            if (string.IsNullOrEmpty(tokens.AccessToken))
+                throw new InvalidOperationException("Claude sign-in has no access token. Sign in again.");
+
+            string updatedJson = null;
+            if (tokens.ExpiresAtMs.HasValue && tokens.ExpiresAtMs.Value <= JsonUtil.UnixNowMs() + 60000L && !string.IsNullOrEmpty(tokens.RefreshToken))
+            {
+                var refreshed = await RefreshTokensInJsonAsync(credJsonText, tokens).ConfigureAwait(false);
+                tokens = refreshed.Item1;
+                updatedJson = refreshed.Item2;
+            }
+
+            var first = await RequestUsageAsync(tokens.AccessToken).ConfigureAwait(false);
+            HttpStatusCode status = first.Item1;
+            string body = first.Item2;
+            if (status == HttpStatusCode.Unauthorized && !string.IsNullOrEmpty(tokens.RefreshToken))
+            {
+                var refreshed = await RefreshTokensInJsonAsync(updatedJson ?? credJsonText, tokens).ConfigureAwait(false);
+                tokens = refreshed.Item1;
+                updatedJson = refreshed.Item2;
+                var second = await RequestUsageAsync(tokens.AccessToken).ConfigureAwait(false);
+                status = second.Item1;
+                body = second.Item2;
+            }
+            if (status == HttpStatusCode.Unauthorized || status == HttpStatusCode.Forbidden)
+                throw new InvalidOperationException("Claude auth expired or unauthorized (HTTP " + (int)status + "). Please re-authenticate.");
+            if (status != HttpStatusCode.OK)
+                throw new InvalidOperationException("Claude quota could not be read (HTTP " + (int)status + "). Sign in again if this keeps happening.");
+
+            string email = First(knownEmail, tokens.Email);
+            string plan = !string.IsNullOrEmpty(tokens.PlanType) ? tokens.PlanType : (!string.IsNullOrEmpty(knownPlan) ? knownPlan : "pro");
+            if (string.IsNullOrEmpty(email) || string.IsNullOrEmpty(knownPlan) || knownPlan == "unknown")
+            {
+                try
+                {
+                    var identity = ReadIdentity(customPath, identityConfigDir);
+                    if (identity != null)
+                    {
+                        if (string.IsNullOrEmpty(email) && !string.IsNullOrEmpty(identity.Item1)) email = identity.Item1;
+                        if (!string.IsNullOrEmpty(identity.Item2)) plan = identity.Item2;
+                    }
+                }
+                catch { }
+            }
+
+            var res = new ClaudeLiveResult
+            {
+                Email = email,
+                PlanType = NormalizePlan(plan),
+                Snapshot = ParseUsageJson(body, JsonUtil.UnixNowMs())
+            };
+            return Tuple.Create(res, updatedJson);
+        }
+
         public static async Task<ClaudeLiveResult> FetchLiveAsync(string customPath)
         {
             if (FindClaudeExecutable(customPath) == null)
@@ -166,47 +331,142 @@ namespace CodexUsage
             if (!File.Exists(credPath))
                 throw new InvalidOperationException("Claude is not signed in on this PC. Open Claude Code and sign in, then sync again.");
 
-            var tokens = ReadTokens(credPath);
-            if (string.IsNullOrEmpty(tokens.AccessToken))
-                throw new InvalidOperationException("Claude sign-in has no access token. Sign in again in Claude Code.");
-
-            if (tokens.ExpiresAtMs.HasValue && tokens.ExpiresAtMs.Value <= JsonUtil.UnixNowMs() + 60000L)
-                tokens = await RefreshTokensAsync(credPath, tokens).ConfigureAwait(false);
-
-            HttpStatusCode status;
-            string body;
-            var first = await RequestUsageAsync(tokens.AccessToken).ConfigureAwait(false);
-            status = first.Item1;
-            body = first.Item2;
-            if (status == HttpStatusCode.Unauthorized && !string.IsNullOrEmpty(tokens.RefreshToken))
+            string credJson = File.ReadAllText(credPath, Encoding.UTF8);
+            string configDir = Path.GetDirectoryName(credPath);
+            var pair = await FetchLiveForCredentialsJsonAsync(credJson, customPath, null, null, configDir).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(pair.Item2))
             {
-                tokens = await RefreshTokensAsync(credPath, tokens).ConfigureAwait(false);
-                var second = await RequestUsageAsync(tokens.AccessToken).ConfigureAwait(false);
-                status = second.Item1;
-                body = second.Item2;
+                try { ActiveAuth.AtomicWriteFile(credPath, pair.Item2); } catch { }
             }
-            if (status != HttpStatusCode.OK)
-                throw new InvalidOperationException("Claude quota could not be read (HTTP " + (int)status + "). Sign in again in Claude Code if this keeps happening.");
+            return pair.Item1;
+        }
 
-            string email = null;
-            string plan = "pro";
-            try
+        public static Task<ClaudeLoginHandle> StartClaudeLoginSessionAsync(string claudeExe, string claudeConfigDir)
+        {
+            return Task.Run(delegate
             {
-                var identity = ReadIdentity(customPath);
-                if (identity != null)
+                if (string.IsNullOrEmpty(claudeExe) || !File.Exists(claudeExe))
+                    throw new InvalidOperationException("Claude Code CLI (claude.exe) was not found.");
+
+                Directory.CreateDirectory(claudeConfigDir);
+                var psi = new ProcessStartInfo(claudeExe, "auth login --claudeai")
                 {
-                    email = identity.Item1;
-                    if (!string.IsNullOrEmpty(identity.Item2)) plan = identity.Item2;
-                }
-            }
-            catch { }
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                psi.EnvironmentVariables["CLAUDE_CONFIG_DIR"] = claudeConfigDir;
 
-            return new ClaudeLiveResult
-            {
-                Email = email,
-                PlanType = NormalizePlan(plan),
-                Snapshot = ParseUsageJson(body, JsonUtil.UnixNowMs())
-            };
+                var proc = Process.Start(psi);
+                if (proc == null)
+                    throw new InvalidOperationException("Failed to launch Claude auth login.");
+
+                try { proc.StandardInput.Close(); } catch { }
+
+                var urlTcs = new TaskCompletionSource<string>();
+                var completionTcs = new TaskCompletionSource<LoginCompletionOutcome>();
+                int cancelled = 0;
+
+                Action<string> scanUrl = delegate (string line)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) return;
+                    var m = UrlRegex.Match(line);
+                    if (m.Success)
+                        urlTcs.TrySetResult(m.Value.TrimEnd('.', ',', ';', ')'));
+                };
+
+                Task.Run(async delegate
+                {
+                    try
+                    {
+                        var rOut = Task.Run(async delegate
+                        {
+                            string line;
+                            while ((line = await proc.StandardOutput.ReadLineAsync().ConfigureAwait(false)) != null)
+                                scanUrl(line);
+                        });
+                        var rErr = Task.Run(async delegate
+                        {
+                            string line;
+                            while ((line = await proc.StandardError.ReadLineAsync().ConfigureAwait(false)) != null)
+                                scanUrl(line);
+                        });
+
+                        await Task.WhenAll(rOut, rErr).ConfigureAwait(false);
+                        proc.WaitForExit(15000);
+                        urlTcs.TrySetResult(null);
+
+                        if (Volatile.Read(ref cancelled) != 0)
+                        {
+                            completionTcs.TrySetResult(new LoginCompletionOutcome { Success = false, Error = "Cancelled" });
+                            return;
+                        }
+
+                        string credFile = Path.Combine(claudeConfigDir, ".credentials.json");
+                        if (proc.ExitCode == 0 && File.Exists(credFile))
+                        {
+                            completionTcs.TrySetResult(new LoginCompletionOutcome { Success = true });
+                        }
+                        else if (File.Exists(credFile))
+                        {
+                            completionTcs.TrySetResult(new LoginCompletionOutcome { Success = true });
+                        }
+                        else
+                        {
+                            completionTcs.TrySetResult(new LoginCompletionOutcome
+                            {
+                                Success = false,
+                                Error = "Claude sign-in exited with code " + proc.ExitCode + "."
+                            });
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        urlTcs.TrySetResult(null);
+                        completionTcs.TrySetResult(new LoginCompletionOutcome { Success = false, Error = ex.Message });
+                    }
+                });
+
+                using (var waitUrlTimeout = Task.Delay(2500))
+                {
+                    Task.WhenAny(urlTcs.Task, waitUrlTimeout).GetAwaiter().GetResult();
+                }
+
+                string capturedUrl = urlTcs.Task.IsCompleted ? urlTcs.Task.Result : null;
+
+                return new ClaudeLoginHandle
+                {
+                    LoginId = Guid.NewGuid().ToString("N"),
+                    AuthUrl = capturedUrl,
+                    Completion = completionTcs.Task,
+                    CancelAsync = delegate
+                    {
+                        Interlocked.Exchange(ref cancelled, 1);
+                        try { if (!proc.HasExited) proc.Kill(); } catch { }
+                        completionTcs.TrySetResult(new LoginCompletionOutcome { Success = false, Error = "Cancelled" });
+                        return Task.FromResult(0);
+                    },
+                    Close = delegate
+                    {
+                        try { if (!proc.HasExited) proc.Kill(); } catch { }
+                        try { proc.Dispose(); } catch { }
+                    }
+                };
+            });
+        }
+
+        public static Tuple<string, string> ReadIdentity(string customPath, string configDirOverride = null)
+        {
+            string exe = FindClaudeExecutable(customPath);
+            if (exe == null) return null;
+            string json = RunCapture(exe, "auth status --json", 12000, configDirOverride);
+            var dict = JsonUtil.DeserializeDict(json);
+            if (dict == null) return null;
+            return Tuple.Create(JsonUtil.GetString(dict, "email"), JsonUtil.GetString(dict, "subscriptionType"));
         }
 
         private static void AddExtraWindow(AccountUsageSnapshot snap, string id, string name, Dictionary<string, object> window)
@@ -264,7 +524,7 @@ namespace CodexUsage
             catch { return null; }
         }
 
-        private static string NormalizePlan(string raw)
+        public static string NormalizePlan(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return "pro";
             string low = raw.Trim().ToLowerInvariant();
@@ -276,9 +536,9 @@ namespace CodexUsage
             return low;
         }
 
-        private static OauthTokens ReadTokens(string credPath)
+        private static OauthTokens ReadTokensFromText(string rawJson)
         {
-            var root = JsonUtil.DeserializeDict(File.ReadAllText(credPath, Encoding.UTF8));
+            var root = JsonUtil.DeserializeDict(rawJson);
             var oauth = root != null ? JsonUtil.GetDict(root, "claudeAiOauth") : null;
             if (oauth == null) oauth = root;
             if (oauth == null) return new OauthTokens();
@@ -292,14 +552,16 @@ namespace CodexUsage
             {
                 AccessToken = First(JsonUtil.GetString(oauth, "accessToken"), JsonUtil.GetString(oauth, "access_token")),
                 RefreshToken = First(JsonUtil.GetString(oauth, "refreshToken"), JsonUtil.GetString(oauth, "refresh_token")),
-                ExpiresAtMs = expires
+                ExpiresAtMs = expires,
+                Email = First(JsonUtil.GetString(root, "email"), JsonUtil.GetString(oauth, "email")),
+                PlanType = First(JsonUtil.GetString(oauth, "subscriptionType"), JsonUtil.GetString(root, "subscriptionType"))
             };
         }
 
-        private static async Task<OauthTokens> RefreshTokensAsync(string credPath, OauthTokens current)
+        private static async Task<Tuple<OauthTokens, string>> RefreshTokensInJsonAsync(string credJsonText, OauthTokens current)
         {
             if (current == null || string.IsNullOrEmpty(current.RefreshToken))
-                throw new InvalidOperationException("Claude sign-in expired. Open Claude Code and sign in again.");
+                throw new InvalidOperationException("Claude sign-in expired. Please re-authenticate.");
 
             var payload = new Dictionary<string, object>
             {
@@ -316,30 +578,34 @@ namespace CodexUsage
                 {
                     string body = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                     if (!resp.IsSuccessStatusCode)
-                        throw new InvalidOperationException("Claude sign-in could not be renewed. Open Claude Code and sign in again.");
+                        throw new InvalidOperationException("Claude sign-in could not be renewed. Please re-authenticate.");
 
                     var dict = JsonUtil.DeserializeDict(body);
                     string access = JsonUtil.GetString(dict, "access_token");
                     if (string.IsNullOrEmpty(access))
-                        throw new InvalidOperationException("Claude sign-in could not be renewed. Open Claude Code and sign in again.");
+                        throw new InvalidOperationException("Claude sign-in could not be renewed. Please re-authenticate.");
                     string refresh = JsonUtil.GetString(dict, "refresh_token");
+                    string effectiveRefresh = string.IsNullOrEmpty(refresh) ? current.RefreshToken : refresh;
                     long? expiresIn = JsonUtil.GetNullableLong(dict, "expires_in");
                     long expiresAt = JsonUtil.UnixNowMs() + ((expiresIn.HasValue ? expiresIn.Value : 3600L) * 1000L);
 
-                    WriteTokens(credPath, access, string.IsNullOrEmpty(refresh) ? current.RefreshToken : refresh, expiresAt);
-                    return new OauthTokens
+                    string updatedJson = RewriteTokensJson(credJsonText, access, effectiveRefresh, expiresAt);
+                    var nextTokens = new OauthTokens
                     {
                         AccessToken = access,
-                        RefreshToken = string.IsNullOrEmpty(refresh) ? current.RefreshToken : refresh,
-                        ExpiresAtMs = expiresAt
+                        RefreshToken = effectiveRefresh,
+                        ExpiresAtMs = expiresAt,
+                        Email = current.Email,
+                        PlanType = current.PlanType
                     };
+                    return Tuple.Create(nextTokens, updatedJson);
                 }
             }
         }
 
-        private static void WriteTokens(string credPath, string access, string refresh, long expiresAtMs)
+        private static string RewriteTokensJson(string credJsonText, string access, string refresh, long expiresAtMs)
         {
-            var root = JsonUtil.DeserializeDict(File.ReadAllText(credPath, Encoding.UTF8));
+            var root = JsonUtil.DeserializeDict(credJsonText);
             if (root == null) root = new Dictionary<string, object>();
             var oauth = JsonUtil.GetDict(root, "claudeAiOauth");
             bool nested = oauth != null;
@@ -350,7 +616,7 @@ namespace CodexUsage
             oauth["expiresAt"] = expiresAtMs;
             if (nested) root["claudeAiOauth"] = oauth;
 
-            ActiveAuth.AtomicWriteFile(credPath, JsonUtil.Serialize(root));
+            return JsonUtil.Serialize(root);
         }
 
         private static async Task<Tuple<HttpStatusCode, string>> RequestUsageAsync(string accessToken)
@@ -369,17 +635,7 @@ namespace CodexUsage
             }
         }
 
-        private static Tuple<string, string> ReadIdentity(string customPath)
-        {
-            string exe = FindClaudeExecutable(customPath);
-            if (exe == null) return null;
-            string json = RunCapture(exe, "auth status --json", 12000);
-            var dict = JsonUtil.DeserializeDict(json);
-            if (dict == null) return null;
-            return Tuple.Create(JsonUtil.GetString(dict, "email"), JsonUtil.GetString(dict, "subscriptionType"));
-        }
-
-        private static string RunCapture(string exe, string args, int timeoutMs)
+        private static string RunCapture(string exe, string args, int timeoutMs, string configDirOverride)
         {
             var psi = new ProcessStartInfo(exe, args)
             {
@@ -388,6 +644,8 @@ namespace CodexUsage
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            if (!string.IsNullOrWhiteSpace(configDirOverride))
+                psi.EnvironmentVariables["CLAUDE_CONFIG_DIR"] = configDirOverride.Trim();
             using (var proc = Process.Start(psi))
             {
                 if (proc == null) return "";

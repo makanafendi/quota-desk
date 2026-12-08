@@ -43,6 +43,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ github.ref_name }}"
-          gh release create $tag "release/Quota Desk Setup.exe" "release/Quota Desk.exe" `
-            --title "Quota Desk $tag" `
-            --generate-notes
+          $notesFile = ".github\RELEASE_NOTES.md"
+          if (Test-Path $notesFile) {
+            gh release create $tag "release/Quota Desk Setup.exe" "release/Quota Desk.exe" `
+              --title "Quota Desk $tag" `
+              --notes-file $notesFile
+          } else {
+            gh release create $tag "release/Quota Desk Setup.exe" "release/Quota Desk.exe" `
+              --title "Quota Desk $tag" `
+              --generate-notes
+          }

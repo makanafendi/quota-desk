@@ -17,6 +17,8 @@ namespace CodexUsage
         private readonly string _grokBackupDir;
         private readonly string _codexAuthPath;
         private readonly string _grokAuthPath;
+        private readonly string _claudeCredPath;
+        private readonly string _claudeBackupDir;
         private readonly string _tempBaseDir;
         private readonly NativeDpapiVault _vault;
         private readonly object _stateLock = new object();
@@ -68,7 +70,8 @@ namespace CodexUsage
             string codexAuthPath = null,
             string tempBaseDir = null,
             string grokAuthPath = null,
-            string grokBackupDir = null)
+            string grokBackupDir = null,
+            string claudeCredPath = null)
         {
             _statePath = statePath;
             _dataDir = Path.GetDirectoryName(statePath) ?? Path.GetTempPath();
@@ -77,8 +80,10 @@ namespace CodexUsage
             _grokBackupDir = string.IsNullOrEmpty(grokBackupDir)
                 ? Path.Combine(_dataDir, "backups-grok")
                 : grokBackupDir;
+            _claudeBackupDir = Path.Combine(_dataDir, "backups-claude");
             _codexAuthPath = string.IsNullOrEmpty(codexAuthPath) ? ActiveAuth.GetDefaultCodexAuthPath() : codexAuthPath;
             _grokAuthPath = string.IsNullOrEmpty(grokAuthPath) ? GrokBridge.GetDefaultGrokAuthPath() : grokAuthPath;
+            _claudeCredPath = string.IsNullOrEmpty(claudeCredPath) ? ClaudeBridge.GetCredentialsPath() : claudeCredPath;
             _tempBaseDir = string.IsNullOrEmpty(tempBaseDir) ? Path.GetTempPath() : tempBaseDir;
         }
 
@@ -359,7 +364,7 @@ namespace CodexUsage
 
         private string GetAuthFilesStamp()
         {
-            return GetFileStamp(_codexAuthPath) + "|" + GetFileStamp(_grokAuthPath);
+            return GetFileStamp(_codexAuthPath) + "|" + GetFileStamp(_grokAuthPath) + "|" + GetFileStamp(_claudeCredPath);
         }
 
         public bool RefreshIfExternalAuthChanged()
@@ -498,9 +503,11 @@ namespace CodexUsage
 
             var codexAccounts = Scoring.FilterByProvider(accountsSnapshot, Providers.Codex);
             var grokAccounts = Scoring.FilterByProvider(accountsSnapshot, Providers.Grok);
+            var claudeAccounts = Scoring.FilterByProvider(accountsSnapshot, Providers.Claude);
 
             var activeCodex = ActiveAuth.ReadActiveCodexAuth(_codexAuthPath, codexAccounts);
             var activeGrok = GrokBridge.ReadActiveGrokAuth(_grokAuthPath, grokAccounts);
+            var activeClaude = ClaudeBridge.ReadActiveClaudeAuth(_claudeCredPath, claudeAccounts);
 
             CodexBinaryInfo codexBinary, grokBinary, cursorBinary, agBinary, claudeBinary;
             EnsureBinaryCache(settingsSnapshot, skipBinaryScan, out codexBinary, out grokBinary, out cursorBinary, out agBinary, out claudeBinary);
@@ -517,6 +524,7 @@ namespace CodexUsage
                 settings = settingsSnapshot,
                 activeCodex = activeCodex.Status,
                 activeGrok = activeGrok.Status,
+                activeClaude = activeClaude,
                 codexBinary = codexBinary,
                 grokBinary = grokBinary,
                 cursorBinary = cursorBinary,
@@ -937,7 +945,9 @@ namespace CodexUsage
         public async Task<ImportAccountResult> SyncActiveAntigravityAsync(
             string label = null,
             string color = null,
-            string note = null)
+            string note = null,
+            string email = null,
+            bool createNew = false)
         {
             Load();
             string customAgPath;
@@ -948,34 +958,41 @@ namespace CodexUsage
 
             var live = await FetchAntigravityLiveGuardedAsync(customAgPath).ConfigureAwait(false);
             long nowMs = JsonUtil.UnixNowMs();
+            string resolvedEmail = !string.IsNullOrWhiteSpace(live.Email) ? live.Email.Trim() : (!string.IsNullOrWhiteSpace(email) ? email.Trim() : null);
 
             AccountRecord target;
             bool wasUpdated = false;
             lock (_stateLock)
             {
                 target = null;
-                if (!string.IsNullOrWhiteSpace(live.Email))
+                var agAccs = _state.accounts.Where(a => Providers.Normalize(a.provider) == Providers.Antigravity).ToList();
+                if (!string.IsNullOrWhiteSpace(resolvedEmail))
                 {
-                    target = _state.accounts.FirstOrDefault(a =>
-                        Providers.Normalize(a.provider) == Providers.Antigravity &&
-                        string.Equals(a.email, live.Email, StringComparison.OrdinalIgnoreCase));
-                    if (target == null)
+                    target = agAccs.FirstOrDefault(a =>
+                        string.Equals(a.email, resolvedEmail, StringComparison.OrdinalIgnoreCase));
+                    if (target == null && !createNew)
                     {
-                        target = _state.accounts.FirstOrDefault(a =>
-                            Providers.Normalize(a.provider) == Providers.Antigravity &&
-                            string.IsNullOrWhiteSpace(a.email));
+                        target = agAccs.FirstOrDefault(a => string.IsNullOrWhiteSpace(a.email));
                     }
                 }
-                else
+                else if (!createNew)
                 {
-                    target = _state.accounts.FirstOrDefault(a => Providers.Normalize(a.provider) == Providers.Antigravity);
+                    if (!string.IsNullOrWhiteSpace(label))
+                    {
+                        target = agAccs.FirstOrDefault(a =>
+                            string.Equals(a.label, label.Trim(), StringComparison.OrdinalIgnoreCase));
+                    }
+                    if (target == null && agAccs.Count == 1 && string.IsNullOrWhiteSpace(label))
+                    {
+                        target = agAccs[0];
+                    }
                 }
 
                 if (target != null)
                 {
                     wasUpdated = true;
                     target.provider = Providers.Antigravity;
-                    if (!string.IsNullOrWhiteSpace(live.Email)) target.email = live.Email;
+                    if (!string.IsNullOrWhiteSpace(resolvedEmail)) target.email = resolvedEmail;
                     if (!string.IsNullOrWhiteSpace(live.PlanType) && live.PlanType != "unknown")
                         target.planType = live.PlanType;
                     if (!string.IsNullOrWhiteSpace(label)) target.label = label.Trim();
@@ -989,21 +1006,20 @@ namespace CodexUsage
                 }
                 else
                 {
-                    var provAccs = _state.accounts.Where(a => Providers.Normalize(a.provider) == Providers.Antigravity).ToList();
-                    int nextOrder = provAccs.Count == 0 ? 0 : (provAccs.Max(a => a.order) + 1);
+                    int nextOrder = agAccs.Count == 0 ? 0 : (agAccs.Max(a => a.order) + 1);
                     string pickedColor = !string.IsNullOrWhiteSpace(color)
                         ? color.Trim()
-                        : (provAccs.Count == 0 ? "blue" : Scoring.PickNextUnusedColor(provAccs));
+                        : (agAccs.Count == 0 ? "blue" : Scoring.PickNextUnusedColor(agAccs));
                     string pickedLabel = !string.IsNullOrWhiteSpace(label)
                         ? label.Trim()
-                        : (provAccs.Count == 0 ? "Antigravity" : DefaultLabelForLocked(Providers.Antigravity, live.Email, null));
+                        : (agAccs.Count == 0 ? "Antigravity" : DefaultLabelForLocked(Providers.Antigravity, resolvedEmail, null));
 
                     target = new AccountRecord
                     {
                         id = Guid.NewGuid().ToString(),
                         provider = Providers.Antigravity,
                         label = pickedLabel,
-                        email = live.Email,
+                        email = resolvedEmail,
                         planType = !string.IsNullOrWhiteSpace(live.PlanType) ? live.PlanType : "unknown",
                         color = pickedColor,
                         note = note != null ? note.Trim() : "",
@@ -1023,76 +1039,206 @@ namespace CodexUsage
             return new ImportAccountResult { account = target, wasUpdated = wasUpdated };
         }
 
-        public async Task<ImportAccountResult> SyncActiveClaudeAsync()
+        public ImportAccountResult UpsertClaudeAccountFromCredentialsJson(
+            string credJsonText,
+            string label = null,
+            string color = null,
+            string note = null,
+            string targetAccountId = null,
+            string emailOverride = null,
+            string planOverride = null)
         {
             Load();
-            string custom;
-            lock (_stateLock) { custom = _state.settings.customClaudePath; }
-            var live = await ClaudeBridge.FetchLiveAsync(custom).ConfigureAwait(false);
-            long nowMs = JsonUtil.UnixNowMs();
+            var meta = ClaudeBridge.ParseCredentialsMetadata(credJsonText);
+            if (!meta.HasTokens)
+                throw new InvalidOperationException("Claude credentials file does not contain OAuth tokens.");
+            if (!_vault.IsAvailable())
+                throw new InvalidOperationException("Windows DPAPI credential encryption is unavailable.");
 
-            AccountRecord target;
-            bool wasUpdated;
+            string resolvedEmail = !string.IsNullOrWhiteSpace(emailOverride) ? emailOverride.Trim() : meta.Email;
+            string resolvedPlan = !string.IsNullOrWhiteSpace(planOverride) && planOverride != "unknown"
+                ? ClaudeBridge.NormalizePlan(planOverride)
+                : (!string.IsNullOrWhiteSpace(meta.PlanType) && meta.PlanType != "unknown" ? meta.PlanType : "pro");
+
+            AccountRecord existing = null;
             lock (_stateLock)
             {
                 var claudeAccounts = _state.accounts.Where(a => Providers.Normalize(a.provider) == Providers.Claude).ToList();
-                target = null;
-                if (!string.IsNullOrWhiteSpace(live.Email))
-                {
-                    target = claudeAccounts.FirstOrDefault(a =>
-                        string.Equals(a.email, live.Email, StringComparison.OrdinalIgnoreCase));
-                }
-                if (target == null && claudeAccounts.Count == 1)
-                    target = claudeAccounts[0];
-                if (target == null)
-                {
-                    target = claudeAccounts.FirstOrDefault(a => string.IsNullOrWhiteSpace(a.email));
-                }
+                if (!string.IsNullOrEmpty(targetAccountId))
+                    existing = claudeAccounts.FirstOrDefault(a => a.id == targetAccountId);
+                if (existing == null && !string.IsNullOrWhiteSpace(resolvedEmail))
+                    existing = claudeAccounts.FirstOrDefault(a => !string.IsNullOrWhiteSpace(a.email) && string.Equals(a.email, resolvedEmail, StringComparison.OrdinalIgnoreCase));
+                if (existing == null && !string.IsNullOrEmpty(meta.TokenFingerprint))
+                    existing = claudeAccounts.FirstOrDefault(a => !string.IsNullOrEmpty(a.providerAccountId) && string.Equals(a.providerAccountId, meta.TokenFingerprint, StringComparison.OrdinalIgnoreCase));
+            }
 
-                wasUpdated = target != null;
-                if (target == null)
+            if (existing != null)
+            {
+                _vault.SetAuthJson(existing.id, credJsonText);
+                lock (_stateLock)
                 {
-                    int nextOrder = claudeAccounts.Count == 0 ? 0 : (claudeAccounts.Max(a => a.order) + 1);
-                    target = new AccountRecord
+                    existing.provider = Providers.Claude;
+                    if (!string.IsNullOrWhiteSpace(resolvedEmail)) existing.email = resolvedEmail;
+                    if (!string.IsNullOrWhiteSpace(resolvedPlan) && resolvedPlan != "unknown") existing.planType = resolvedPlan;
+                    if (!string.IsNullOrEmpty(meta.TokenFingerprint)) existing.providerAccountId = meta.TokenFingerprint;
+                    if (!string.IsNullOrWhiteSpace(label)) existing.label = label.Trim();
+                    if (!string.IsNullOrWhiteSpace(color)) existing.color = color.Trim();
+                    if (note != null && note.Trim().Length > 0) existing.note = note.Trim();
+                    if (existing.status == "auth_expired" || existing.status == "error")
                     {
-                        id = Guid.NewGuid().ToString(),
-                        provider = Providers.Claude,
-                        label = DefaultLabelForLocked(Providers.Claude, live.Email, null),
-                        email = live.Email,
-                        planType = string.IsNullOrEmpty(live.PlanType) ? "pro" : live.PlanType,
-                        color = claudeAccounts.Count == 0 ? "amber" : Scoring.PickNextUnusedColor(claudeAccounts),
-                        note = "",
-                        order = nextOrder,
-                        addedAt = nowMs,
-                        status = "ok"
-                    };
-                    _state.accounts.Add(target);
+                        existing.status = "ok";
+                        existing.errorMessage = null;
+                    }
+                    SaveLocked();
                 }
+                return new ImportAccountResult { account = existing, wasUpdated = true };
+            }
 
-                ApplyClaudeLiveLocked(target, live, nowMs);
+            string id = Guid.NewGuid().ToString();
+            _vault.SetAuthJson(id, credJsonText);
+
+            AccountRecord record;
+            lock (_stateLock)
+            {
+                var claudeAccounts = _state.accounts.Where(a => Providers.Normalize(a.provider) == Providers.Claude).ToList();
+                int nextOrder = claudeAccounts.Count == 0 ? 0 : (claudeAccounts.Max(a => a.order) + 1);
+                string defaultColor = claudeAccounts.Count == 0 ? "amber" : Scoring.PickNextUnusedColor(claudeAccounts);
+                string resolvedLabel = !string.IsNullOrWhiteSpace(label)
+                    ? label.Trim()
+                    : DefaultLabelForLocked(Providers.Claude, resolvedEmail, null);
+
+                record = new AccountRecord
+                {
+                    id = id,
+                    provider = Providers.Claude,
+                    label = resolvedLabel,
+                    color = !string.IsNullOrWhiteSpace(color) ? color.Trim() : defaultColor,
+                    note = note != null ? note.Trim() : "",
+                    order = nextOrder,
+                    email = resolvedEmail,
+                    providerAccountId = meta.TokenFingerprint,
+                    planType = resolvedPlan,
+                    addedAt = JsonUtil.UnixNowMs(),
+                    status = "idle"
+                };
+                _state.accounts.Add(record);
                 SaveLocked();
             }
 
+            return new ImportAccountResult { account = record, wasUpdated = false };
+        }
+
+        public async Task<ImportAccountResult> ImportActiveClaudeAsync(
+            string label = null,
+            string color = null,
+            string note = null)
+        {
+            Load();
+            if (!File.Exists(_claudeCredPath))
+                throw new FileNotFoundException("No active Claude Code sign-in found at " + _claudeCredPath);
+
+            string rawText = File.ReadAllText(_claudeCredPath, Encoding.UTF8);
+            string custom;
+            lock (_stateLock) { custom = _state.settings.customClaudePath; }
+
+            string email = null;
+            string plan = null;
+            try
+            {
+                var identity = ClaudeBridge.ReadIdentity(custom, Path.GetDirectoryName(_claudeCredPath));
+                if (identity != null)
+                {
+                    email = identity.Item1;
+                    plan = identity.Item2;
+                }
+            }
+            catch { }
+
+            var res = UpsertClaudeAccountFromCredentialsJson(rawText, label, color, note, null, email, plan);
             EmitState();
-            return new ImportAccountResult { account = target, wasUpdated = wasUpdated };
+            await RefreshAccountAsync(res.account.id).ConfigureAwait(false);
+            var fresh = GetDashboardState();
+            var updated = fresh.accounts.FirstOrDefault(a => a.id == res.account.id) ?? res.account;
+            return new ImportAccountResult { account = updated, wasUpdated = res.wasUpdated };
+        }
+
+        public async Task<ImportAccountResult> ImportClaudeCredentialsFileAsync(string filePath)
+        {
+            Load();
+            string rawText = File.ReadAllText(filePath, Encoding.UTF8);
+            var res = UpsertClaudeAccountFromCredentialsJson(rawText);
+            EmitState();
+            await RefreshAccountAsync(res.account.id).ConfigureAwait(false);
+            var fresh = GetDashboardState();
+            var updated = fresh.accounts.FirstOrDefault(a => a.id == res.account.id) ?? res.account;
+            return new ImportAccountResult { account = updated, wasUpdated = res.wasUpdated };
+        }
+
+        public async Task<ImportAccountResult> SyncActiveClaudeAsync()
+        {
+            return await ImportActiveClaudeAsync().ConfigureAwait(false);
         }
 
         private async Task RefreshClaudeAccountCoreAsync(AccountRecord account)
         {
             string custom;
-            lock (_stateLock) { custom = _state.settings.customClaudePath; }
-            var live = await ClaudeBridge.FetchLiveAsync(custom).ConfigureAwait(false);
+            string savedEmail;
+            string savedPlan;
+            lock (_stateLock)
+            {
+                custom = _state.settings.customClaudePath;
+                savedEmail = account.email;
+                savedPlan = account.planType;
+            }
+
+            string credJson = null;
+            if (_vault.IsAvailable())
+            {
+                try { credJson = _vault.GetAuthJson(account.id); }
+                catch { credJson = null; }
+            }
+
+            string idConfigDir = null;
+            if (string.IsNullOrEmpty(credJson) && File.Exists(_claudeCredPath))
+            {
+                bool singleClaude;
+                lock (_stateLock)
+                {
+                    singleClaude = _state.accounts.Count(a => Providers.Normalize(a.provider) == Providers.Claude) <= 1;
+                }
+                string candidate = File.ReadAllText(_claudeCredPath, Encoding.UTF8);
+                var candMeta = ClaudeBridge.ParseCredentialsMetadata(candidate);
+                bool matchesFp = !string.IsNullOrEmpty(account.providerAccountId) &&
+                    string.Equals(account.providerAccountId, candMeta.TokenFingerprint, StringComparison.OrdinalIgnoreCase);
+                if (singleClaude || matchesFp)
+                {
+                    credJson = candidate;
+                    idConfigDir = Path.GetDirectoryName(_claudeCredPath);
+                    if (_vault.IsAvailable())
+                    {
+                        try { _vault.SetAuthJson(account.id, credJson); } catch { }
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(credJson))
+                throw new InvalidOperationException("No Claude credentials stored for this account. Please re-authenticate.");
+
+            var fetched = await ClaudeBridge.FetchLiveForCredentialsJsonAsync(
+                credJson, custom, savedEmail, savedPlan, idConfigDir).ConfigureAwait(false);
+
+            if (!string.IsNullOrEmpty(fetched.Item2) && _vault.IsAvailable())
+            {
+                try { _vault.SetAuthJson(account.id, fetched.Item2); } catch { }
+            }
+
             lock (_stateLock)
             {
                 if (!AccountExistsLocked(account.id)) return;
-                var claudeAccounts = _state.accounts.Where(a => Providers.Normalize(a.provider) == Providers.Claude).ToList();
-                bool emailDiffers = !string.IsNullOrWhiteSpace(account.email)
-                    && !string.IsNullOrWhiteSpace(live.Email)
-                    && !string.Equals(account.email, live.Email, StringComparison.OrdinalIgnoreCase);
-                if (emailDiffers && claudeAccounts.Count > 1)
-                    throw new AntigravityLeftUnchangedException(
-                        "Claude is signed in as " + live.Email + ". This saved account was left unchanged.");
-                ApplyClaudeLiveLocked(account, live, JsonUtil.UnixNowMs());
+                ApplyClaudeLiveLocked(account, fetched.Item1, JsonUtil.UnixNowMs());
+                var meta = ClaudeBridge.ParseCredentialsMetadata(fetched.Item2 ?? credJson);
+                if (!string.IsNullOrEmpty(meta.TokenFingerprint))
+                    account.providerAccountId = meta.TokenFingerprint;
                 SaveLocked();
             }
         }
@@ -1263,23 +1409,32 @@ namespace CodexUsage
             Load();
             lock (_stateLock)
             {
-                string targetId = SelectAntigravityRefreshTargetId(_state.accounts, live.Email);
+                string writeId;
                 if (!string.IsNullOrEmpty(requestedAccountId))
                 {
-                    if (!string.Equals(targetId, requestedAccountId, StringComparison.Ordinal))
+                    var reqAcc = _state.accounts.FirstOrDefault(a => a.id == requestedAccountId);
+                    if (reqAcc == null) return "Antigravity account was not found.";
+
+                    if (!string.IsNullOrWhiteSpace(live.Email))
                     {
-                        string who = string.IsNullOrWhiteSpace(live.Email) ? "a different Google account" : live.Email.Trim();
-                        return "Antigravity is signed in as " + who + ". This saved account was left unchanged.";
+                        string targetId = SelectAntigravityRefreshTargetId(_state.accounts, live.Email);
+                        if (!string.Equals(targetId, requestedAccountId, StringComparison.Ordinal))
+                            return "Antigravity is signed in as " + live.Email.Trim() + ". This saved account was left unchanged.";
                     }
+                    writeId = requestedAccountId;
                 }
-                else if (string.IsNullOrEmpty(targetId))
+                else
                 {
-                    if (string.IsNullOrWhiteSpace(live.Email))
-                        return "Antigravity did not report a signed-in email, so your saved accounts were left unchanged.";
-                    return "Antigravity is signed in as " + live.Email.Trim() + ". None of your saved Antigravity accounts match, so they were left unchanged.";
+                    string targetId = SelectAntigravityRefreshTargetId(_state.accounts, live.Email);
+                    if (string.IsNullOrEmpty(targetId))
+                    {
+                        if (string.IsNullOrWhiteSpace(live.Email))
+                            return "Antigravity did not report a signed-in email, so your saved accounts were left unchanged.";
+                        return "Antigravity is signed in as " + live.Email.Trim() + ". None of your saved Antigravity accounts match, so they were left unchanged.";
+                    }
+                    writeId = targetId;
                 }
 
-                string writeId = !string.IsNullOrEmpty(requestedAccountId) ? requestedAccountId : targetId;
                 var target = _state.accounts.FirstOrDefault(a => a.id == writeId);
                 if (target == null) return "Antigravity account was not found.";
                 ApplyLiveAntigravityLocked(target, live);
@@ -1506,8 +1661,17 @@ namespace CodexUsage
             }
             if (target == Providers.Claude)
             {
-                await SyncActiveClaudeAsync().ConfigureAwait(false);
-                return GetDashboardState();
+                Load();
+                bool hasAny;
+                lock (_stateLock)
+                {
+                    hasAny = _state.accounts.Any(a => Providers.Normalize(a.provider) == Providers.Claude);
+                }
+                if (!hasAny)
+                {
+                    await ImportActiveClaudeAsync().ConfigureAwait(false);
+                    return GetDashboardState();
+                }
             }
             return await RefreshMatchingAsync(a => Providers.Normalize(a.provider) == target).ConfigureAwait(false);
         }
@@ -1517,22 +1681,16 @@ namespace CodexUsage
             Load();
             List<string> ids;
             bool includeAntigravity;
-            bool includeClaude;
             lock (_stateLock)
             {
                 var matched = _state.accounts.Where(predicate).ToList();
                 includeAntigravity = matched.Any(a => Providers.Normalize(a.provider) == Providers.Antigravity);
-                includeClaude = matched.Any(a => Providers.Normalize(a.provider) == Providers.Claude);
                 ids = matched
-                    .Where(a =>
-                    {
-                        string p = Providers.Normalize(a.provider);
-                        return p != Providers.Antigravity && p != Providers.Claude;
-                    })
+                    .Where(a => Providers.Normalize(a.provider) != Providers.Antigravity)
                     .Select(a => a.id)
                     .ToList();
             }
-            if (ids.Count == 0 && !includeAntigravity && !includeClaude) return GetDashboardState();
+            if (ids.Count == 0 && !includeAntigravity) return GetDashboardState();
 
             int cursor = -1;
             int workers = Math.Min(3, ids.Count);
@@ -1553,11 +1711,6 @@ namespace CodexUsage
                 await Task.WhenAll(tasks).ConfigureAwait(false);
             if (includeAntigravity)
                 await RefreshSignedInAntigravityAsync().ConfigureAwait(false);
-            if (includeClaude)
-            {
-                try { await SyncActiveClaudeAsync().ConfigureAwait(false); }
-                catch { }
-            }
             return EmitState();
         }
 
@@ -1568,6 +1721,10 @@ namespace CodexUsage
             string note = null,
             string targetAccountId = null)
         {
+            if (string.Equals(mode, "claudeOAuth", StringComparison.OrdinalIgnoreCase))
+            {
+                return await StartClaudeLoginAsync(label, color, note, targetAccountId).ConfigureAwait(false);
+            }
             if (string.Equals(mode, "grokOAuth", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(mode, "grokDeviceCode", StringComparison.OrdinalIgnoreCase))
             {
@@ -1812,6 +1969,134 @@ namespace CodexUsage
             };
         }
 
+        public async Task<LoginSessionInfo> StartClaudeLoginAsync(
+            string label = null,
+            string color = null,
+            string note = null,
+            string targetAccountId = null)
+        {
+            Load();
+            if (!_vault.IsAvailable())
+                throw new InvalidOperationException("Windows DPAPI encryption is not available.");
+
+            string customPath;
+            lock (_stateLock) { customPath = _state.settings.customClaudePath; }
+
+            var exe = ClaudeBridge.FindClaudeExecutable(customPath);
+            if (exe == null)
+                throw new InvalidOperationException("Claude Code CLI (claude.exe) was not found. Install it from claude.ai/download.");
+
+            string sessionId = Guid.NewGuid().ToString("N");
+            string claudeConfigDir = Path.Combine(_tempBaseDir, "claude-usage-login-" + sessionId);
+            Directory.CreateDirectory(claudeConfigDir);
+
+            ClaudeLoginHandle login;
+            try
+            {
+                login = await ClaudeBridge.StartClaudeLoginSessionAsync(exe, claudeConfigDir).ConfigureAwait(false);
+            }
+            catch
+            {
+                NativeDpapiVault.ShredAndRemoveDirectory(claudeConfigDir);
+                throw;
+            }
+
+            var entry = new ActiveLoginEntry
+            {
+                SessionId = sessionId,
+                Provider = Providers.Claude,
+                EphemeralHomeDir = claudeConfigDir,
+                CancelAsync = login.CancelAsync,
+                Close = login.Close,
+                CleanedUp = 0
+            };
+            _activeLogins[sessionId] = entry;
+
+            Action cleanup = delegate
+            {
+                if (Interlocked.Exchange(ref entry.CleanedUp, 1) != 0) return;
+                ActiveLoginEntry removed;
+                _activeLogins.TryRemove(sessionId, out removed);
+                try { login.Close(); } catch { }
+                NativeDpapiVault.ShredAndRemoveDirectory(claudeConfigDir);
+            };
+
+            var unused = Task.Run(async delegate
+            {
+                try
+                {
+                    var outcome = await login.Completion.ConfigureAwait(false);
+                    if (entry.CleanedUp != 0) return;
+
+                    if (!outcome.Success)
+                    {
+                        cleanup();
+                        bool cancelled = string.Equals(outcome.Error, "Cancelled", StringComparison.OrdinalIgnoreCase);
+                        EmitLogin(new LoginSessionEvent
+                        {
+                            sessionId = sessionId,
+                            provider = Providers.Claude,
+                            status = cancelled ? "cancelled" : "failed",
+                            error = cancelled ? null : (!string.IsNullOrEmpty(outcome.Error) ? outcome.Error : "Claude sign-in did not complete.")
+                        });
+                        return;
+                    }
+
+                    string credJsonText = await WaitForAuthJsonFileAsync(Path.Combine(claudeConfigDir, ".credentials.json")).ConfigureAwait(false);
+                    if (string.IsNullOrEmpty(credJsonText))
+                        throw new InvalidOperationException("Sign-in succeeded, but Claude Code did not write .credentials.json.");
+
+                    string email = null;
+                    string plan = null;
+                    try
+                    {
+                        var idInfo = ClaudeBridge.ReadIdentity(customPath, claudeConfigDir);
+                        if (idInfo != null) { email = idInfo.Item1; plan = idInfo.Item2; }
+                    }
+                    catch { }
+
+                    var upserted = UpsertClaudeAccountFromCredentialsJson(credJsonText, label, color, note, targetAccountId, email, plan);
+                    cleanup();
+                    EmitState();
+
+                    await RefreshAccountAsync(upserted.account.id).ConfigureAwait(false);
+                    var freshState = GetDashboardState();
+                    var freshAcc = freshState.accounts.FirstOrDefault(a => a.id == upserted.account.id) ?? upserted.account;
+
+                    EmitLogin(new LoginSessionEvent
+                    {
+                        sessionId = sessionId,
+                        provider = Providers.Claude,
+                        status = "completed",
+                        account = freshAcc,
+                        wasUpdated = upserted.wasUpdated
+                    });
+                }
+                catch (Exception ex)
+                {
+                    cleanup();
+                    EmitLogin(new LoginSessionEvent
+                    {
+                        sessionId = sessionId,
+                        provider = Providers.Claude,
+                        status = "failed",
+                        error = ex.Message
+                    });
+                }
+            });
+            GC.KeepAlive(unused);
+
+            return new LoginSessionInfo
+            {
+                sessionId = sessionId,
+                provider = Providers.Claude,
+                mode = "claudeOAuth",
+                loginId = login.LoginId,
+                authUrl = login.AuthUrl,
+                targetAccountId = targetAccountId
+            };
+        }
+
         private static async Task<string> WaitForAuthJsonFileAsync(string authPath)
         {
             for (int attempt = 0; attempt < 15; attempt++)
@@ -1866,7 +2151,30 @@ namespace CodexUsage
             if (string.IsNullOrEmpty(targetAuth))
                 throw new InvalidOperationException("No credentials stored for this account. Please re-authenticate first.");
 
-            if (provider == Providers.Grok)
+            if (provider == Providers.Claude)
+            {
+                if (File.Exists(_claudeCredPath))
+                {
+                    try
+                    {
+                        Directory.CreateDirectory(_claudeBackupDir);
+                        string bkName = "claude-pre-switch-" + DateTime.UtcNow.ToString("yyyyMMddHHmmssfff") + ".json";
+                        ActiveAuth.AtomicWriteFile(Path.Combine(_claudeBackupDir, bkName), File.ReadAllText(_claudeCredPath, Encoding.UTF8));
+                    }
+                    catch { }
+                }
+                string credDir = Path.GetDirectoryName(_claudeCredPath);
+                if (!string.IsNullOrEmpty(credDir)) Directory.CreateDirectory(credDir);
+                ActiveAuth.AtomicWriteFile(_claudeCredPath, targetAuth);
+                var fresh = EmitState();
+                return new SwitchActiveResult
+                {
+                    activeCodex = fresh.activeCodex,
+                    activeGrok = fresh.activeGrok,
+                    activeClaude = fresh.activeClaude
+                };
+            }
+            else if (provider == Providers.Grok)
             {
                 string syncedPrev = SyncNewerActiveGrokTokenBackToVault();
                 var backup = GrokBridge.CreateGrokBackup(_grokAuthPath, _grokBackupDir, "pre-switch");
@@ -2120,7 +2428,7 @@ namespace CodexUsage
 
                     string authJson = null;
                     string prov = Providers.Normalize(cloned.provider);
-                    if (prov == Providers.Codex || prov == Providers.Grok)
+                    if (prov == Providers.Codex || prov == Providers.Grok || prov == Providers.Claude)
                     {
                         try { authJson = _vault.GetAuthJson(acc.id); }
                         catch { authJson = null; }
@@ -2296,6 +2604,19 @@ namespace CodexUsage
                 {
                     if (localMeta == null || !localMeta.ExpiresAtSec.HasValue) return true;
                     return incMeta.ExpiresAtSec.Value > localMeta.ExpiresAtSec.Value;
+                }
+                return false;
+            }
+            else if (prov == Providers.Claude)
+            {
+                ClaudeAuthMetadata localMeta = null;
+                ClaudeAuthMetadata incMeta = null;
+                try { localMeta = ClaudeBridge.ParseCredentialsMetadata(localAuthJson); } catch { }
+                try { incMeta = ClaudeBridge.ParseCredentialsMetadata(incomingAuthJson); } catch { }
+                if (incMeta != null && incMeta.ExpiresAtMs.HasValue)
+                {
+                    if (localMeta == null || !localMeta.ExpiresAtMs.HasValue) return true;
+                    return incMeta.ExpiresAtMs.Value > localMeta.ExpiresAtMs.Value;
                 }
                 return false;
             }

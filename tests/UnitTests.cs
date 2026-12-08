@@ -952,6 +952,63 @@ public static class UnitTests
                 Assert(noMatch != null && noMatch.Contains("left unchanged"), "Unmatched signed-in Antigravity account must not be copied onto saved accounts");
                 Assert(svc.GetDashboardState().accounts.Count(a => a.provider == Providers.Antigravity) == 2, "Unmatched live sign-in must not create or delete Antigravity accounts");
 
+                string noEmailReq = svc.ApplyFetchedAntigravity(new LiveAntigravityFetchResult
+                {
+                    Email = null,
+                    PlanType = "ai_pro",
+                    Snapshot = new AccountUsageSnapshot
+                    {
+                        fetchedAt = JsonUtil.UnixNowMs(),
+                        rateLimits = new RateLimitSnapshot
+                        {
+                            limitId = "gemini",
+                            primary = new RateLimitWindow { usedPercent = 12, windowDurationMins = 300, resetsAt = nowSec + 900 }
+                        }
+                    }
+                }, ag1.account.id);
+                Assert(noEmailReq == null, "Explicit Antigravity account refresh must succeed when CLI omits email");
+                Assert(svc.GetDashboardState().accounts.First(a => a.id == ag1.account.id).snapshot.rateLimits.primary.usedPercent == 12,
+                    "Explicit no-email refresh must update only the selected Antigravity account");
+
+                string claudeCredPath = Path.Combine(tmp, "claude-creds.json");
+                var claudeSvc = new AccountService(
+                    Path.Combine(tmp, "claude-state.json"),
+                    new NativeDpapiVault(Path.Combine(tmp, "claude-vault.json")),
+                    Path.Combine(tmp, "bk-cc"), Path.Combine(tmp, "cc-auth.json"), tmp,
+                    Path.Combine(tmp, "cg-auth.json"), Path.Combine(tmp, "bk-cg"),
+                    claudeCredPath);
+                string clJson1 = JsonUtil.Serialize(new Dictionary<string, object>
+                {
+                    { "claudeAiOauth", new Dictionary<string, object>
+                        {
+                            { "accessToken", "cl-at-1" },
+                            { "refreshToken", "cl-rt-1" },
+                            { "expiresAt", (nowSec + 3600) * 1000L },
+                            { "subscriptionType", "pro" }
+                        }
+                    }
+                });
+                string clJson2 = JsonUtil.Serialize(new Dictionary<string, object>
+                {
+                    { "claudeAiOauth", new Dictionary<string, object>
+                        {
+                            { "accessToken", "cl-at-2" },
+                            { "refreshToken", "cl-rt-2" },
+                            { "expiresAt", (nowSec + 7200) * 1000L },
+                            { "subscriptionType", "max" }
+                        }
+                    }
+                });
+                var cl1 = claudeSvc.UpsertClaudeAccountFromCredentialsJson(clJson1, "Claude One", null, null, null, "one@anthropic.com", "pro");
+                var cl2 = claudeSvc.UpsertClaudeAccountFromCredentialsJson(clJson2, "Claude Two", null, null, null, "two@anthropic.com", "max");
+                Assert(cl1.account.id != cl2.account.id && !cl2.wasUpdated, "Multiple Claude accounts must coexist independently");
+                Assert(claudeSvc.GetDashboardState().accounts.Count(a => a.provider == Providers.Claude) == 2, "Expected 2 separate Claude accounts");
+                claudeSvc.SetActiveAccount(cl2.account.id);
+                var clStateAfter = claudeSvc.GetDashboardState();
+                Assert(clStateAfter.activeClaude != null && clStateAfter.activeClaude.exists && clStateAfter.activeClaude.matchedAccountId == cl2.account.id,
+                    "SetActiveAccount must switch ~/.claude/.credentials.json to Claude Two");
+                Assert(File.ReadAllText(claudeCredPath).Contains("cl-rt-2"), "Switched Claude credentials file must contain cl-rt-2");
+
                 string oldTok = MakeAuth("tok@example.com", "acct-tok", "2026-12-01T08:00:00Z", "plus");
                 string newTok = MakeAuth("tok@example.com", "acct-tok", "2026-12-01T14:00:00Z", "plus");
                 var srcVault2 = new NativeDpapiVault(Path.Combine(tmp, "src2-vault.json"));
