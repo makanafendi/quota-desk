@@ -119,7 +119,7 @@ namespace CodexUsage
 
     public static class AppRelease
     {
-        public const string Version = "1.2.0";
+        public const string Version = "1.2.1";
         public const string GitHubOwner = "makanafendi";
         public const string GitHubRepo = "quota-desk";
     }
@@ -182,6 +182,7 @@ namespace CodexUsage
         public string sortMode { get; set; }
         public string percentDisplay { get; set; }
         public string activeProvider { get; set; }
+        public string activeAntigravityAccountId { get; set; }
         public string customCodexPath { get; set; }
         public string customGrokPath { get; set; }
         public string customCursorPath { get; set; }
@@ -200,6 +201,7 @@ namespace CodexUsage
             sortMode = "best";
             percentDisplay = "remaining";
             activeProvider = Providers.Codex;
+            activeAntigravityAccountId = null;
             customCodexPath = "";
             customGrokPath = "";
             customCursorPath = "";

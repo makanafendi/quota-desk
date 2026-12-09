@@ -443,6 +443,7 @@ namespace CodexUsage
                 sortMode = s.sortMode,
                 percentDisplay = s.percentDisplay,
                 activeProvider = s.activeProvider,
+                activeAntigravityAccountId = s.activeAntigravityAccountId,
                 customCodexPath = s.customCodexPath,
                 customGrokPath = s.customGrokPath,
                 customCursorPath = s.customCursorPath,
@@ -1002,6 +1003,7 @@ namespace CodexUsage
                     target.lastSyncedAt = nowMs;
                     target.status = "ok";
                     target.errorMessage = null;
+                    _state.settings.activeAntigravityAccountId = target.id;
                     SaveLocked();
                 }
                 else
@@ -1031,6 +1033,7 @@ namespace CodexUsage
                         errorMessage = null
                     };
                     _state.accounts.Add(target);
+                    _state.settings.activeAntigravityAccountId = target.id;
                     SaveLocked();
                 }
             }
@@ -1403,6 +1406,42 @@ namespace CodexUsage
             return null;
         }
 
+        public static string ResolveActiveAntigravityAccountId(IList<AccountRecord> accounts, string configuredActiveId)
+        {
+            var ag = new List<AccountRecord>();
+            if (accounts != null)
+            {
+                foreach (var acc in accounts)
+                {
+                    if (acc != null && Providers.Normalize(acc.provider) == Providers.Antigravity)
+                        ag.Add(acc);
+                }
+            }
+            if (ag.Count == 0) return null;
+
+            if (!string.IsNullOrWhiteSpace(configuredActiveId))
+            {
+                foreach (var acc in ag)
+                {
+                    if (string.Equals(acc.id, configuredActiveId, StringComparison.Ordinal))
+                        return acc.id;
+                }
+            }
+
+            AccountRecord latest = ag[0];
+            long latestTs = latest.lastSyncedAt ?? latest.addedAt;
+            for (int i = 1; i < ag.Count; i++)
+            {
+                long ts = ag[i].lastSyncedAt ?? ag[i].addedAt;
+                if (ts > latestTs)
+                {
+                    latest = ag[i];
+                    latestTs = ts;
+                }
+            }
+            return latest.id;
+        }
+
         internal string ApplyFetchedAntigravity(LiveAntigravityFetchResult live, string requestedAccountId)
         {
             if (live == null) throw new ArgumentNullException("live");
@@ -1426,6 +1465,15 @@ namespace CodexUsage
                 else
                 {
                     string targetId = SelectAntigravityRefreshTargetId(_state.accounts, live.Email);
+                    if (string.IsNullOrEmpty(targetId) && string.IsNullOrWhiteSpace(live.Email))
+                    {
+                        string configured = _state.settings != null ? _state.settings.activeAntigravityAccountId : null;
+                        if (!string.IsNullOrWhiteSpace(configured) &&
+                            _state.accounts.Any(a => a.id == configured && Providers.Normalize(a.provider) == Providers.Antigravity))
+                        {
+                            targetId = configured;
+                        }
+                    }
                     if (string.IsNullOrEmpty(targetId))
                     {
                         if (string.IsNullOrWhiteSpace(live.Email))
@@ -1438,6 +1486,8 @@ namespace CodexUsage
                 var target = _state.accounts.FirstOrDefault(a => a.id == writeId);
                 if (target == null) return "Antigravity account was not found.";
                 ApplyLiveAntigravityLocked(target, live);
+                if (_state.settings != null)
+                    _state.settings.activeAntigravityAccountId = target.id;
                 SaveLocked();
                 return null;
             }
@@ -2145,7 +2195,21 @@ namespace CodexUsage
 
             string provider = Providers.Normalize(target.provider);
             if (provider == Providers.Antigravity)
-                throw new InvalidOperationException("Antigravity accounts are tracked in companion mode and do not swap local CLI files.");
+            {
+                lock (_stateLock)
+                {
+                    if (_state.settings != null)
+                        _state.settings.activeAntigravityAccountId = target.id;
+                    SaveLocked();
+                }
+                var freshAg = EmitState();
+                return new SwitchActiveResult
+                {
+                    activeCodex = freshAg.activeCodex,
+                    activeGrok = freshAg.activeGrok,
+                    activeClaude = freshAg.activeClaude
+                };
+            }
 
             string targetAuth = _vault.GetAuthJson(accountId);
             if (string.IsNullOrEmpty(targetAuth))

@@ -497,7 +497,7 @@ namespace CodexUsage
                     try { proc.StandardInput.Close(); } catch { }
                     var stdoutTask = proc.StandardOutput.ReadToEndAsync();
                     var stderrTask = proc.StandardError.ReadToEndAsync();
-                    int waitMs = Math.Max(timeoutMs, 20000);
+                    int waitMs = Math.Max(timeoutMs, 75000);
                     if (!proc.WaitForExit(waitMs))
                     {
                         try { proc.Kill(); } catch { }

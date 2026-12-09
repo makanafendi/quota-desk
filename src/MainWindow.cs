@@ -50,6 +50,7 @@ namespace CodexUsage
             public double Width;
             public bool HeaderTwoRow;
             public bool CompactTabs;
+            public bool WidePadding;
             public bool StripStacked;
             public bool ListStacked;
             public int CardCols;
@@ -94,7 +95,6 @@ namespace CodexUsage
             };
             _mainContent = new StackPanel
             {
-                MaxWidth = 1240,
                 Margin = new Thickness(18, 14, 18, 16)
             };
             _mainScroll.Content = _mainContent;
@@ -433,19 +433,21 @@ namespace CodexUsage
             double w = ActualWidth > 1 ? ActualWidth : Width;
             if (double.IsNaN(w) || w < 1) w = 1000;
             bool compactTabs = w < 620;
+            bool widePadding = w >= 1400;
             bool headerTwoRow = w < 940;
             bool stripStacked = w < 680;
             bool listStacked = w < 760;
-            int cardCols = w >= 880 ? 3 : (w >= 580 ? 2 : 1);
+            int cardCols = w >= 1720 ? 5 : (w >= 1340 ? 4 : (w >= 920 ? 3 : (w >= 600 ? 2 : 1)));
             return new ResponsiveLayout
             {
                 Width = w,
                 HeaderTwoRow = headerTwoRow,
                 CompactTabs = compactTabs,
+                WidePadding = widePadding,
                 StripStacked = stripStacked,
                 ListStacked = listStacked,
                 CardCols = cardCols,
-                Key = string.Format("{0}:{1}:{2}:{3}:{4}", headerTwoRow, compactTabs, stripStacked, listStacked, cardCols)
+                Key = string.Format("{0}:{1}:{2}:{3}:{4}:{5}", headerTwoRow, compactTabs, widePadding, stripStacked, listStacked, cardCols)
             };
         }
 
@@ -635,10 +637,18 @@ namespace CodexUsage
                     {
                         _switchingId = null;
                         var acc = _state != null ? _state.accounts.FirstOrDefault(a => a.id == accountId) : null;
-                        string provWord = (acc != null && Providers.Normalize(acc.provider) == Providers.Grok)
-                            ? "Grok CLI"
-                            : ((acc != null && Providers.Normalize(acc.provider) == Providers.Claude) ? "Claude" : "Codex");
-                        ShowToast("Switched active " + provWord + " login to " + (acc != null ? acc.label : "account") + ".", false);
+                        string accProv = acc != null ? Providers.Normalize(acc.provider) : Providers.Codex;
+                        if (accProv == Providers.Antigravity)
+                        {
+                            ShowToast("Marked " + (acc != null ? acc.label : "account") + " as your active Antigravity account.", false);
+                        }
+                        else
+                        {
+                            string provWord = accProv == Providers.Grok
+                                ? "Grok CLI"
+                                : (accProv == Providers.Claude ? "Claude" : "Codex");
+                            ShowToast("Switched active " + provWord + " login to " + (acc != null ? acc.label : "account") + ".", false);
+                        }
                         RenderAll();
                     }));
                     GC.KeepAlive(op);
@@ -769,11 +779,18 @@ namespace CodexUsage
             var acc = _state != null ? _state.accounts.FirstOrDefault(a => a.id == accountId) : null;
             if (acc == null) return;
             string prov = Providers.Normalize(acc.provider);
+            string activeAgId = prov == Providers.Antigravity
+                ? AccountService.ResolveActiveAntigravityAccountId(
+                    Scoring.FilterByProvider(_state.accounts, Providers.Antigravity),
+                    _state.settings != null ? _state.settings.activeAntigravityAccountId : null)
+                : null;
             bool isActive = prov == Providers.Grok
                 ? (_state.activeGrok != null && _state.activeGrok.matchedAccountId == acc.id)
                 : (prov == Providers.Claude
                     ? (_state.activeClaude != null && _state.activeClaude.matchedAccountId == acc.id)
-                    : (prov == Providers.Codex && _state.activeCodex != null && _state.activeCodex.matchedAccountId == acc.id));
+                    : (prov == Providers.Antigravity
+                        ? (activeAgId == acc.id)
+                        : (prov == Providers.Codex && _state.activeCodex != null && _state.activeCodex.matchedAccountId == acc.id)));
 
             string customAg = (_state.settings != null) ? _state.settings.customAntigravityPath : "";
             var dlg = new AccountDetailDialog(
@@ -900,9 +917,8 @@ namespace CodexUsage
             if (_state == null) return;
             var layout = GetLayout();
             _lastLayoutKey = layout.Key;
-            _mainContent.Margin = layout.CompactTabs
-                ? new Thickness(12, 12, 12, 14)
-                : new Thickness(18, 14, 18, 16);
+            double hPad = layout.WidePadding ? 28 : (layout.CompactTabs ? 12 : 18);
+            _mainContent.Margin = new Thickness(hPad, layout.CompactTabs ? 12 : 14, hPad, layout.CompactTabs ? 14 : 16);
             RenderHeader(layout);
             RenderMainBody(layout);
         }
@@ -911,7 +927,8 @@ namespace CodexUsage
         {
             _headerBorder.Background = _palette.BgHeader;
             _headerBorder.BorderBrush = _palette.BorderSubtle;
-            _headerBorder.Padding = new Thickness(layout.CompactTabs ? 12 : 18, 10, layout.CompactTabs ? 12 : 18, 10);
+            double hPad = layout.WidePadding ? 28 : (layout.CompactTabs ? 12 : 18);
+            _headerBorder.Padding = new Thickness(hPad, 10, hPad, 10);
 
             long nowSec = JsonUtil.UnixNowSec();
             string prov = ActiveProvider;
@@ -1027,7 +1044,7 @@ namespace CodexUsage
 
             if (layout.HeaderTwoRow)
             {
-                var stacked = new StackPanel { MaxWidth = 1240 };
+                var stacked = new StackPanel();
                 stacked.Children.Add(tabsBar);
                 rightControls.Margin = new Thickness(0, 6, 0, 0);
                 rightControls.HorizontalAlignment = HorizontalAlignment.Left;
@@ -1036,7 +1053,7 @@ namespace CodexUsage
             }
             else
             {
-                var inner = new DockPanel { MaxWidth = 1240 };
+                var inner = new DockPanel();
                 DockPanel.SetDock(rightControls, Dock.Right);
                 inner.Children.Add(rightControls);
                 inner.Children.Add(tabsBar);
@@ -1914,8 +1931,8 @@ namespace CodexUsage
             var g = new Grid();
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.85, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.20, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.30, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, MinWidth = 215 });
             return g;
         }
 
@@ -2142,6 +2159,9 @@ namespace CodexUsage
             }
 
             var agAccounts = Scoring.SortAccounts(agAccountsRaw, _state.settings.sortMode, nowSec);
+            string activeAgId = AccountService.ResolveActiveAntigravityAccountId(
+                agAccounts,
+                _state.settings != null ? _state.settings.activeAntigravityAccountId : null);
             RenderAntigravitySummaryStrip(agAccounts, agCliFound, agDesktopFound, nowMs, nowSec, layout);
 
             foreach (var errAcc in agAccounts)
@@ -2153,9 +2173,9 @@ namespace CodexUsage
             }
 
             if (_state.settings.viewMode == "grid")
-                RenderAntigravityCards(agAccounts, agCliFound, agDesktopFound, nowMs, layout);
+                RenderAntigravityCards(agAccounts, activeAgId, agCliFound, agDesktopFound, nowMs, layout);
             else
-                RenderAntigravityCompactList(agAccounts, agCliFound, agDesktopFound, nowMs, layout);
+                RenderAntigravityCompactList(agAccounts, activeAgId, agCliFound, agDesktopFound, nowMs, layout);
 
             if (_state.settings.sortMode == "custom" && agAccounts.Count > 1)
                 AddReorderHint();
@@ -2368,6 +2388,7 @@ namespace CodexUsage
 
         private void RenderAntigravityCompactList(
             List<AccountRecord> agAccounts,
+            string activeAgId,
             bool agCliFound,
             bool agDesktopFound,
             long nowMs,
@@ -2427,6 +2448,7 @@ namespace CodexUsage
                 string partnerTitle = (multiAccounts || customName) ? (acc.label + " · Partner") : "Partner Models";
                 string partnerDotColor = string.Equals(acc.color, "violet", StringComparison.OrdinalIgnoreCase) ? "cyan" : "violet";
 
+                bool isActiveAcc = acc.id == activeAgId;
                 stack.Children.Add(MakeAntigravityListRow(
                     acc,
                     i,
@@ -2439,7 +2461,9 @@ namespace CodexUsage
                     !hideEmails ? (acc.email ?? "Google Antigravity account") : null,
                     gNorm,
                     true,
+                    isActiveAcc,
                     true,
+                    false,
                     isRefreshing,
                     agCliFound,
                     agDesktopFound,
@@ -2459,7 +2483,9 @@ namespace CodexUsage
                     null,
                     pNorm,
                     false,
+                    isActiveAcc,
                     hasNextRow,
+                    hasNextRow && multiAccounts,
                     isRefreshing,
                     agCliFound,
                     agDesktopFound,
@@ -2482,8 +2508,10 @@ namespace CodexUsage
             string badgeText,
             string emailSubtitle,
             NormalizedRateWindows norm,
-            bool isPrimaryRow,
+            bool isGeminiRow,
+            bool isActiveAccount,
             bool hasBottomDivider,
+            bool isAccountGroupDivider,
             bool isRefreshing,
             bool agCliFound,
             bool agDesktopFound,
@@ -2492,11 +2520,12 @@ namespace CodexUsage
         {
             bool hideEmails = HideEmails;
             string pctWord = _state.settings.percentDisplay == "used" ? "used" : "left";
-            var rowBg = isPrimaryRow ? _palette.BgActiveRow : _palette.BgSurface;
-            var rowHover = isPrimaryRow ? _palette.BgActiveRowHover : _palette.BgSurfaceHover;
+            bool highlightActive = isGeminiRow && isActiveAccount;
+            var rowBg = highlightActive ? _palette.BgActiveRow : _palette.BgSurface;
+            var rowHover = highlightActive ? _palette.BgActiveRowHover : _palette.BgSurfaceHover;
 
             var rowOuter = new Grid { Background = rowBg, Cursor = Cursors.Hand };
-            if (isPrimaryRow)
+            if (highlightActive)
             {
                 rowOuter.Children.Add(new Border
                 {
@@ -2510,7 +2539,7 @@ namespace CodexUsage
 
             var rowBorder = new Border
             {
-                BorderBrush = _palette.BorderSubtle,
+                BorderBrush = isAccountGroupDivider ? _palette.BorderStrong : _palette.BorderSubtle,
                 BorderThickness = new Thickness(0, 0, 0, hasBottomDivider ? 1 : 0),
                 Padding = new Thickness(16, hideEmails ? 13 : 11, 14, hideEmails ? 13 : 11)
             };
@@ -2529,7 +2558,7 @@ namespace CodexUsage
             var idCell = MakeListIdentityCell(dotColor, title, subTag, agPills, emailSubtitle);
 
             UIElement col1El, col2El;
-            if (isPrimaryRow && acc.status == "error" && norm.ShortWindow == null && norm.WeeklyWindow == null)
+            if (isGeminiRow && acc.status == "error" && norm.ShortWindow == null && norm.WeeklyWindow == null)
             {
                 var ep = UiControls.MakePill("Refresh error", _palette.DangerSoft, _palette.Danger);
                 ep.HorizontalAlignment = HorizontalAlignment.Left;
@@ -2577,14 +2606,25 @@ namespace CodexUsage
             refOne.Margin = new Thickness(0, 2, 6, 2);
             acts.Children.Add(refOne);
 
-            if (isPrimaryRow)
+            if (highlightActive)
             {
                 var actPill = UiControls.MakeActiveBadge(_palette, 74);
                 actPill.ToolTip = agCliFound
-                    ? ("Synced " + Scoring.FormatTimeAgo(acc.lastSyncedAt, nowMs) + " via Antigravity CLI")
-                    : "Tracked Antigravity quota";
+                    ? ("Active Antigravity account · Synced " + Scoring.FormatTimeAgo(acc.lastSyncedAt, nowMs))
+                    : "Active Antigravity account";
                 actPill.Margin = new Thickness(0, 2, 0, 2);
                 acts.Children.Add(actPill);
+            }
+            else if (isGeminiRow)
+            {
+                var setActBtn = UiControls.MakeButton(
+                    _switchingId == acc.id ? "…" : "Set Active",
+                    _palette, ButtonVariant.Default, delegate { HandleSetActive(acc.id); }, true,
+                    "Mark as your currently signed-in Antigravity account");
+                setActBtn.MinWidth = 74;
+                setActBtn.IsEnabled = _switchingId == null;
+                setActBtn.Margin = new Thickness(0, 2, 0, 2);
+                acts.Children.Add(setActBtn);
             }
             else if (agDesktopFound || agCliFound)
             {
@@ -2657,6 +2697,7 @@ namespace CodexUsage
 
         private void RenderAntigravityCards(
             List<AccountRecord> agAccounts,
+            string activeAgId,
             bool agCliFound,
             bool agDesktopFound,
             long nowMs,
@@ -2665,7 +2706,8 @@ namespace CodexUsage
             bool hideEmails = HideEmails;
             bool multiAccounts = agAccounts.Count > 1;
             int totalCards = agAccounts.Count * 2;
-            int cols = Math.Max(1, Math.Min(layout.CardCols, totalCards <= 2 ? 2 : layout.CardCols));
+            int evenMaxCols = layout.CardCols >= 4 ? 4 : (layout.CardCols >= 2 ? 2 : 1);
+            int cols = Math.Max(1, Math.Min(evenMaxCols, totalCards <= 2 ? 2 : evenMaxCols));
             int rows = (int)Math.Ceiling(totalCards / (double)cols);
 
             var grid = new Grid();
@@ -2684,6 +2726,7 @@ namespace CodexUsage
             foreach (var acc in agAccounts)
             {
                 bool isRefreshing = acc.status == "refreshing" || _syncingAntigravity;
+                bool isActiveAcc = acc.id == activeAgId;
                 var rl = acc.snapshot != null ? acc.snapshot.rateLimits : null;
                 var gNorm = Scoring.NormalizeWindows(rl);
                 RateLimitSnapshot partnerRl = null;
@@ -2703,7 +2746,7 @@ namespace CodexUsage
                     acc, geminiTitle, Scoring.FormatPlanLabel(acc.planType, Providers.Antigravity),
                     acc.color, isLiveSource ? "Live" : null,
                     !hideEmails ? (acc.email ?? "Google Antigravity account") : null,
-                    gNorm, true, isRefreshing, agCliFound, agDesktopFound, nowMs);
+                    gNorm, true, isActiveAcc, isRefreshing, agCliFound, agDesktopFound, nowMs);
                 Grid.SetColumn(c1, (cardIdx % cols) * 2);
                 Grid.SetRow(c1, (cardIdx / cols) * 2);
                 grid.Children.Add(c1);
@@ -2712,7 +2755,7 @@ namespace CodexUsage
                 var c2 = MakeAntigravityCard(
                     acc, partnerTitle, "Claude / GPT",
                     partnerDotColor, null, null,
-                    pNorm, false, isRefreshing, agCliFound, agDesktopFound, nowMs);
+                    pNorm, false, isActiveAcc, isRefreshing, agCliFound, agDesktopFound, nowMs);
                 Grid.SetColumn(c2, (cardIdx % cols) * 2);
                 Grid.SetRow(c2, (cardIdx / cols) * 2);
                 grid.Children.Add(c2);
@@ -2730,15 +2773,17 @@ namespace CodexUsage
             string badgeText,
             string emailSubtitle,
             NormalizedRateWindows norm,
-            bool isPrimaryCard,
+            bool isGeminiCard,
+            bool isActiveAccount,
             bool isRefreshing,
             bool agCliFound,
             bool agDesktopFound,
             long nowMs)
         {
-            var normalBg = isPrimaryCard ? _palette.BgActiveRow : _palette.BgSurface;
-            var hoverBg = isPrimaryCard ? _palette.BgActiveRowHover : _palette.BgSurfaceHover;
-            var normalBorder = isPrimaryCard ? _palette.AccentBorder : _palette.BorderSubtle;
+            bool highlightCard = isGeminiCard && isActiveAccount;
+            var normalBg = highlightCard ? _palette.BgActiveRow : _palette.BgSurface;
+            var hoverBg = highlightCard ? _palette.BgActiveRowHover : _palette.BgSurfaceHover;
+            var normalBorder = highlightCard ? _palette.AccentBorder : _palette.BorderSubtle;
 
             var card = new Border
             {
@@ -2783,7 +2828,7 @@ namespace CodexUsage
             body.Children.Add(hdrStack);
 
             var midStack = new StackPanel { VerticalAlignment = VerticalAlignment.Top };
-            if (isPrimaryCard && acc.status == "error" && norm.ShortWindow == null && norm.WeeklyWindow == null)
+            if (isGeminiCard && acc.status == "error" && norm.ShortWindow == null && norm.WeeklyWindow == null)
             {
                 var eb = MakeCardErrorBanner("Sync failed", "Retry", ButtonVariant.Default, delegate { TriggerRefreshOne(acc.id); });
                 eb.ToolTip = acc.errorMessage;
@@ -2801,9 +2846,19 @@ namespace CodexUsage
 
             var foot = new DockPanel();
             var rightFoot = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            if (isPrimaryCard)
+            if (highlightCard)
             {
                 rightFoot.Children.Add(UiControls.MakeActiveBadge(_palette, 74));
+            }
+            else if (isGeminiCard)
+            {
+                var setActBtn = UiControls.MakeButton(
+                    _switchingId == acc.id ? "…" : "Set Active",
+                    _palette, ButtonVariant.Default, delegate { HandleSetActive(acc.id); }, true,
+                    "Mark as your currently signed-in Antigravity account");
+                setActBtn.MinWidth = 74;
+                setActBtn.IsEnabled = _switchingId == null;
+                rightFoot.Children.Add(setActBtn);
             }
             else if (agDesktopFound || agCliFound)
             {
@@ -2849,7 +2904,7 @@ namespace CodexUsage
             card.MouseEnter += delegate
             {
                 card.Background = hoverBg;
-                if (!isPrimaryCard) card.BorderBrush = _palette.BorderStrong;
+                if (!highlightCard) card.BorderBrush = _palette.BorderStrong;
                 rf.Opacity = 1.0;
                 detailsHint.Opacity = 0.85;
             };
@@ -3437,10 +3492,10 @@ namespace CodexUsage
         private Grid MakeListRowGrid()
         {
             var g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.20, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.30, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.30, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.40, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.05, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.35, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.35, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, MinWidth = 175 });
             return g;
         }
 

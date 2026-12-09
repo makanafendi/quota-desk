@@ -970,6 +970,34 @@ public static class UnitTests
                 Assert(svc.GetDashboardState().accounts.First(a => a.id == ag1.account.id).snapshot.rateLimits.primary.usedPercent == 12,
                     "Explicit no-email refresh must update only the selected Antigravity account");
 
+                Assert(svc.GetDashboardState().settings.activeAntigravityAccountId == ag1.account.id,
+                    "Refreshing an Antigravity account must set it as the single active Antigravity account");
+                svc.SetActiveAccount(ag2.account.id);
+                var agAfterSet = svc.GetDashboardState();
+                Assert(agAfterSet.settings.activeAntigravityAccountId == ag2.account.id,
+                    "SetActiveAccount must switch activeAntigravityAccountId to the selected account");
+                Assert(AccountService.ResolveActiveAntigravityAccountId(agAfterSet.accounts, agAfterSet.settings.activeAntigravityAccountId) == ag2.account.id,
+                    "ResolveActiveAntigravityAccountId must return only the active Antigravity account");
+                string activeNoEmail = svc.ApplyFetchedAntigravity(new LiveAntigravityFetchResult
+                {
+                    Email = null,
+                    PlanType = "ai_ultra",
+                    Snapshot = new AccountUsageSnapshot
+                    {
+                        fetchedAt = JsonUtil.UnixNowMs(),
+                        rateLimits = new RateLimitSnapshot
+                        {
+                            limitId = "gemini",
+                            primary = new RateLimitWindow { usedPercent = 31, windowDurationMins = 300, resetsAt = nowSec + 1200 }
+                        }
+                    }
+                }, null);
+                Assert(activeNoEmail == null, "Unscoped no-email Antigravity refresh must target the single active Antigravity account");
+                Assert(svc.GetDashboardState().accounts.First(a => a.id == ag2.account.id).snapshot.rateLimits.primary.usedPercent == 31,
+                    "Active Antigravity account must receive the live update");
+                Assert(svc.GetDashboardState().accounts.First(a => a.id == ag1.account.id).snapshot.rateLimits.primary.usedPercent == 12,
+                    "Inactive Antigravity account must stay untouched");
+
                 string claudeCredPath = Path.Combine(tmp, "claude-creds.json");
                 var claudeSvc = new AccountService(
                     Path.Combine(tmp, "claude-state.json"),

@@ -1,10 +1,6 @@
-## What's New in Quota Desk v1.2.0
+## What's New in Quota Desk v1.2.1
 
-### Multi-Account Tracking Across Every Provider
-- **Claude Code Multi-Account & OAuth Switching:** Add and track multiple Claude accounts simultaneously via isolated browser sign-in (`claude auth login` with `CLAUDE_CONFIG_DIR`), active `~/.claude/.credentials.json` import, or `.credentials.json` file import. Encrypted credentials are stored in Windows DPAPI Vault, quotas refresh independently per account, `~/.claude` switches in one click, and portable encrypted `.ucbackup` files preserve Claude tokens too.
-- **Multi-Account Antigravity Support:** Save multiple Antigravity accounts via **Live sync** (`Save as a new account` + optional Google email tag) as well as **Paste /usage & Manual Entry**, and refresh individual accounts without overwriting your other saved entries.
-
-### Cleaner UI & Seamless In-App Updates
-- **Single Non-Redundant Update Control:** Compact update status pill directly in the top header (`Download` → `↓ %` → `Installing…` → `Restart to update`) plus an **UPDATES** status card inside **Settings → General**, without duplicate inline banners.
-- **Cleaner Empty States:** Removed the extra `grok.com/dashboard` link from the Cursor / Grok empty card so all four provider empty views stay uniform and uncluttered.
-- **Inno Setup 6 Installer:** Automated per-user Windows installer (`Quota Desk Setup.exe`) with clean legacy upgrade migration and data preservation on uninstall.
+### Fixes & Improvements
+- **Single Active Antigravity Account:** Fixed an issue where every saved Antigravity account showed a green `✓ Active` badge simultaneously. Quota Desk now tracks one active Antigravity account at a time (auto-selecting your most recently synced account on upgrade), lets you switch which one is marked active via **Set Active**, separates each account's Gemini/Partner pair visually, and refreshes only the active Antigravity account on unscoped top-bar refresh.
+- **Full-Width Responsive Maximized Layout:** Removed the hardcoded `1240px` max-width cap on the header and dashboard content so maximizing Quota Desk on wide monitors fills the window smoothly without giant blank side margins, scales Cards up to 4–5 columns (with paired `4 / 2 / 1` columns for Antigravity Gemini+Partner cards), and aligns the `Status` column cleanly at every viewport width.
+- **More Reliable Antigravity CLI Sync:** Extended the `agy usage --json` wait timeout to prevent premature timeouts on slower responses.

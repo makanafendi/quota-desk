@@ -1590,7 +1590,7 @@ namespace CodexUsage
             else if (_provider == Providers.Antigravity && _account.snapshot != null && _account.snapshot.antigravityUsage != null &&
                 AntigravityBridge.IsLiveUpdateSource(_account.snapshot.antigravityUsage.updateSource))
             {
-                var live = UiControls.MakeIconPill(Icons.Check(_palette.Accent, 11), "Live", _palette.AccentBg, _palette.Accent, _palette.AccentBorder);
+                var live = UiControls.MakePill("Live", _palette.BgSubtle, _palette.TextSecondary);
                 live.Margin = new Thickness(0, 0, 6, 4);
                 titleLine.Children.Add(live);
             }
@@ -1733,7 +1733,24 @@ namespace CodexUsage
                     GC.KeepAlive(ignored);
                     ClosePage();
                 });
-                buttonBar = DialogHelpers.MakeRightButtonBar(refreshBtn, closeBtn, saveBtn, openAg, updBtn);
+                if (_isActive)
+                {
+                    buttonBar = DialogHelpers.MakeRightButtonBar(refreshBtn, closeBtn, saveBtn, openAg, updBtn);
+                }
+                else
+                {
+                    var markBtn = UiControls.MakeButton("Set Active", _palette, ButtonVariant.Default, delegate
+                    {
+                        try
+                        {
+                            _service.SetActiveAccount(_account.id);
+                            _onNotify("Marked " + _account.label + " as your active Antigravity account.", false);
+                            if (!_closed) ClosePage();
+                        }
+                        catch (Exception ex) { ShowDetailError(ex.Message); }
+                    }, false, "Mark this Antigravity account as active");
+                    buttonBar = DialogHelpers.MakeRightButtonBar(refreshBtn, markBtn, closeBtn, saveBtn, openAg, updBtn);
+                }
             }
             else
             {
